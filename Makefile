@@ -60,6 +60,8 @@ image_deploy = $(if $(filter exchange-shim,$1),mcp/agentgateway,$(if $(filter ag
 # Values below are what the working demo cluster runs (captured 2026-08-05).
 # To move up: bump one, `make platform`, and re-run `make status` + `make smoke`.
 ISTIO_VERSION      ?= 1.30.3
+# The 1.30 charts default to registry.istio.io/release, decommissioned 2026-12-16.
+ISTIO_HUB          ?= docker.io/istio
 SPIRE_VERSION      ?= 0.30.2
 SPIRE_CRDS_VERSION ?= 0.6.1
 TEMPO_VERSION      ?= 1.24.4
@@ -212,16 +214,18 @@ gateway-api-crds: ## Install the Kubernetes Gateway API CRDs (required for Istio
 
 .PHONY: istio-install
 istio-install: ## Install Istio Ambient (base + istiod + cni + ztunnel) via Helm
-	helm repo add istio https://istio-release.storage.googleapis.com/charts 2>/dev/null || true
+	# The old GCS bucket (istio-release.storage.googleapis.com) is decommissioned on
+	# 2026-12-16. --force-update repoints an `istio` alias already registered there.
+	helm repo add istio https://blob.istio.io/istio-release/charts --force-update
 	helm repo update istio
 	kubectl apply -f k8s/istio/namespace.yaml
 	helm upgrade --install istio-base istio/base -n istio-system --version $(ISTIO_VERSION) --wait --timeout 3m
 	helm upgrade --install istiod istio/istiod -n istio-system --version $(ISTIO_VERSION) \
-	  -f k8s/istio/values-istiod.yaml --wait --timeout 5m
+	  -f k8s/istio/values-istiod.yaml --set global.hub=$(ISTIO_HUB) --wait --timeout 5m
 	helm upgrade --install istio-cni istio/cni -n istio-system --version $(ISTIO_VERSION) \
-	  -f k8s/istio/values-cni.yaml --wait --timeout 3m
+	  -f k8s/istio/values-cni.yaml --set global.hub=$(ISTIO_HUB) --wait --timeout 3m
 	helm upgrade --install ztunnel istio/ztunnel -n istio-system --version $(ISTIO_VERSION) \
-	  -f k8s/istio/values-ztunnel.yaml --wait --timeout 3m
+	  -f k8s/istio/values-ztunnel.yaml --set global.hub=$(ISTIO_HUB) --wait --timeout 3m
 
 .PHONY: istio-ingress-install
 istio-ingress-install: ## Install the Istio edge gateway (terminates browser TLS, hostPort 80/443)
