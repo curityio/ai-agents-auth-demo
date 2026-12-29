@@ -24,6 +24,31 @@ if [ "$(grep -c 'mcpProtocolVersion: "2026-07-28"' "$REPO_ROOT/$CFG")" = 2 ]; th
 else
   red "FAIL both resourceMetadata blocks must set mcpProtocolVersion: \"2026-07-28\""; fail=1
 fi
+# OAuth Actor Profile (docs/actor-profile.md): both PRMs advertise
+# actor_profile_required (§10.2), and the three agent-facing routes evaluate tokens
+# as delegated (§8.1/§8.2): conforming act required, depth ≤ 4, outermost actor
+# allow-listed per route. The deny rules must exist on every one of those routes.
+if [ "$(grep -c 'actorProfileRequired: true' "$REPO_ROOT/$CFG")" = 2 ]; then
+  green "OK   both PRMs advertise actor_profile_required"
+else
+  red "FAIL both resourceMetadata blocks must set actorProfileRequired: true"; fail=1
+fi
+for rule in "- deny: '!has(jwt.act) || !has(jwt.act.sub) || !has(jwt.act.iss)'" \
+            "|| has(jwt.act.act.act.act.act))))))'" \
+            "- deny: 'jwt.act.iss != \"https://oidc-discovery.demo.curity.local\" || !(jwt.act.sub in ["; do
+  if [ "$(grep -cF -- "$rule" "$REPO_ROOT/$CFG")" = 3 ]; then
+    green "OK   inspect, ops and llm routes carry: ${rule:0:60}…"
+  else
+    red "FAIL expected 3 routes with: $rule"; fail=1
+  fi
+done
+check "ops route authorizes only the specialist as outermost actor" "$CFG" \
+  '!(jwt.act.sub in ["spiffe://demo.curity.local/ns/agents/sa/agent-specialist"])'
+if grep -qE "^[[:space:]]*- allow:" "$REPO_ROOT/$CFG"; then
+  red "FAIL an allow rule turns a route's deny list into an allowlist (fact #27)"; fail=1
+else
+  green "OK   authorization rules stay deny/require-only"
+fi
 check "edge Gateway serves mcp-gateway.localtest.me"     k8s/istio/gateway-edge.yaml "- mcp-gateway.localtest.me"
 check "edge routes the host to the gateway Service"      k8s/istio/gateway-edge.yaml "host: agentgateway.mcp.svc.cluster.local"
 check "mkcert issues the host's cert"                    scripts/mkcert-bootstrap.sh '"mcp-gateway.localtest.me"'

@@ -451,7 +451,7 @@ export function buildJourney(kind: Tone): Step[] {
     s.run(READ_HOPS);
     s.finish(
       'inspect-api',
-      'inspect-api never exchanges · it verifies the act chain and reads the cluster',
+      'inspect-api never exchanges · it checks the outermost actor (mcp-inspect) and reads the cluster',
     );
   } else {
     s.start(
@@ -466,7 +466,7 @@ export function buildJourney(kind: Tone): Step[] {
     s.modelCall('agent-specialist');
     s.travel('agent-specialist', 'agentgateway', OPS_GATE.carry);
     s.run(PRIVILEGED_HOPS);
-    s.finish('ops-api', 'ops-api verifies the act chain + acr=mfa · then restarts the deployment');
+    s.finish('ops-api', 'ops-api checks the outermost actor (mcp-ops) + acr=mfa · then restarts the deployment');
   }
   return s.steps;
 }

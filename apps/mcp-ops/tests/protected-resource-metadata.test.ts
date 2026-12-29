@@ -14,6 +14,8 @@ describe('buildResourceMetadata', () => {
     expect(doc.scopes_supported).toContain('ops:write');
     expect(doc.acr_values_supported).toContain('mfa');
     expect(doc.bearer_methods_supported).toEqual(['header']);
+    // OAuth Actor Profile §10.2: delegated access requires a conforming `act`.
+    expect(doc.actor_profile_required).toBe(true);
   });
 
   it('omits acr_values_supported when acrValuesSupported is not provided', () => {

@@ -23,12 +23,13 @@ describe('loadConfig (ops-api)', () => {
     expect(cfg.requiredScopes).toEqual(['ops:write']);
     expect(cfg.requiredAcr).toBe('mfa');
     expect(cfg.targetNamespace).toBe('prod');
-    expect(cfg.expectedActorChain.map((re) => re.source)).toEqual([
-      '^spiffe:\\/\\/demo\\.curity\\.local\\/ns\\/mcp\\/sa\\/mcp-ops$',
-      '^spiffe:\\/\\/demo\\.curity\\.local\\/ns\\/mcp\\/sa\\/agentgateway$',
-      '^spiffe:\\/\\/demo\\.curity\\.local\\/ns\\/agents\\/sa\\/agent-specialist$',
-      '^spiffe:\\/\\/demo\\.curity\\.local\\/ns\\/agents\\/sa\\/agent-copilot$',
-    ]);
+    // OAuth Actor Profile §8.2: only the outermost actor is authorized.
+    expect(cfg.actorPolicy).toEqual({
+      allowedActors: [
+        { iss: 'https://oidc-discovery.demo.curity.local', sub: 'spiffe://demo.curity.local/ns/mcp/sa/mcp-ops' },
+      ],
+      trustedActorIssuers: ['https://oidc-discovery.demo.curity.local'],
+    });
   });
 
   it('throws when a required env var is missing', () => {
@@ -36,11 +37,4 @@ describe('loadConfig (ops-api)', () => {
     expect(() => loadConfig()).toThrow(/CURITY_ISSUER/);
   });
 
-  it('includes agentgateway as the second chain position', () => {
-    const cfg = loadConfig();
-    expect(cfg.expectedActorChain.length).toBe(4);
-    expect(cfg.expectedActorChain[1]!.test('spiffe://demo.curity.local/ns/mcp/sa/agentgateway')).toBe(
-      true,
-    );
-  });
 });

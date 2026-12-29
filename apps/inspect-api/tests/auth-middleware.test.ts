@@ -8,8 +8,13 @@ vi.mock('@ai-agents-demo/auth-curity', async () => {
   return { ...actual, verifyJwt: vi.fn() };
 });
 
-import { verifyJwt, CurityAuthError } from '@ai-agents-demo/auth-curity';
-import { authMiddleware, walkActChain, chainMatchesAny } from '../src/auth-middleware.js';
+import {
+  verifyJwt,
+  CurityAuthError,
+  demoWorkloadActor,
+  SPIRE_ACTOR_NAMESPACE,
+} from '@ai-agents-demo/auth-curity';
+import { authMiddleware } from '../src/auth-middleware.js';
 import type { Config } from '../src/config.js';
 
 const cfg: Config = {
@@ -18,23 +23,24 @@ const cfg: Config = {
   curityJwksUri: 'https://curity.localtest.me/oauth/v2/oauth-anonymous/jwks',
   expectedAudience: 'inspect-api',
   requiredScopes: ['inspect:read'],
-  expectedActorChains: [
-    [
-      /^spiffe:\/\/demo\.curity\.local\/ns\/mcp\/sa\/mcp-inspect$/,
-      /^spiffe:\/\/demo\.curity\.local\/ns\/agents\/sa\/agent-copilot$/,
-    ],
-    [
-      /^spiffe:\/\/demo\.curity\.local\/ns\/mcp\/sa\/mcp-inspect$/,
-      /^spiffe:\/\/demo\.curity\.local\/ns\/agents\/sa\/agent-specialist$/,
-      /^spiffe:\/\/demo\.curity\.local\/ns\/agents\/sa\/agent-copilot$/,
-    ],
-  ],
+  actorPolicy: {
+    allowedActors: [demoWorkloadActor('mcp', 'mcp-inspect')],
+    trustedActorIssuers: [SPIRE_ACTOR_NAMESPACE],
+  },
   targetNamespace: 'prod',
 };
 
+const NS = SPIRE_ACTOR_NAMESPACE;
 const MCP_INSPECT = 'spiffe://demo.curity.local/ns/mcp/sa/mcp-inspect';
+const GATEWAY = 'spiffe://demo.curity.local/ns/mcp/sa/agentgateway';
+const SPECIALIST = 'spiffe://demo.curity.local/ns/agents/sa/agent-specialist';
 const COPILOT = 'spiffe://demo.curity.local/ns/agents/sa/agent-copilot';
-const FULL_ACT = { sub: MCP_INSPECT, act: { sub: COPILOT } };
+/** Actor-profile-conformant hop (§3.4: sub + iss). */
+const hop = (sub: string, act?: unknown) => ({ sub, iss: NS, ...(act ? { act } : {}) });
+/** Read path A: mcp-inspect ▸ agentgateway ▸ agent-copilot. */
+const FULL_ACT = hop(MCP_INSPECT, hop(GATEWAY, hop(COPILOT)));
+/** Read path B: mcp-inspect ▸ agentgateway ▸ agent-specialist ▸ agent-copilot. */
+const SPECIALIST_ACT = hop(MCP_INSPECT, hop(GATEWAY, hop(SPECIALIST, hop(COPILOT))));
 
 function mockRes() {
   const res = {
@@ -65,57 +71,6 @@ function mockReq(authz?: string): Request {
   } as unknown as Request;
 }
 
-describe('walkActChain', () => {
-  it('returns depth-2 outer→inner', () => {
-    expect(walkActChain(FULL_ACT)).toEqual([MCP_INSPECT, COPILOT]);
-  });
-  it('walks outer→inner (plan fixture)', () => {
-    expect(walkActChain({ sub: 'a', act: { sub: 'b' } })).toEqual(['a', 'b']);
-  });
-});
-
-const ID = (ns: string, sa: string) => new RegExp(`^spiffe://demo\\.curity\\.local/ns/${ns}/sa/${sa}$`);
-const COPILOT_CHAIN = [ID('mcp', 'mcp-inspect'), ID('agents', 'agent-copilot')];
-const SPECIALIST_CHAIN = [
-  ID('mcp', 'mcp-inspect'),
-  ID('agents', 'agent-specialist'),
-  ID('agents', 'agent-copilot'),
-];
-const sid = (ns: string, sa: string) => `spiffe://demo.curity.local/ns/${ns}/sa/${sa}`;
-
-describe('chainMatchesAny', () => {
-  const allowed = [COPILOT_CHAIN, SPECIALIST_CHAIN];
-
-  it('accepts the copilot 2-chain', () => {
-    expect(
-      chainMatchesAny([sid('mcp', 'mcp-inspect'), sid('agents', 'agent-copilot')], allowed),
-    ).toBe(true);
-  });
-
-  it('accepts the specialist 3-chain', () => {
-    expect(
-      chainMatchesAny(
-        [
-          sid('mcp', 'mcp-inspect'),
-          sid('agents', 'agent-specialist'),
-          sid('agents', 'agent-copilot'),
-        ],
-        allowed,
-      ),
-    ).toBe(true);
-  });
-
-  it('rejects a spliced/unknown chain', () => {
-    expect(
-      chainMatchesAny([sid('mcp', 'mcp-ops'), sid('agents', 'agent-copilot')], allowed),
-    ).toBe(false);
-  });
-
-  it('rejects a chain of the wrong length', () => {
-    expect(chainMatchesAny([sid('mcp', 'mcp-inspect')], allowed)).toBe(false);
-  });
-});
-
 describe('authMiddleware (inspect-api)', () => {
   beforeEach(() => vi.mocked(verifyJwt).mockReset());
 
@@ -140,33 +95,43 @@ describe('authMiddleware (inspect-api)', () => {
     expect(res.body).toMatchObject({ error: 'insufficient_scope' });
   });
 
-  it('403 act_chain when mcp-inspect actor is absent (flat act — no allowed chain matches)', async () => {
+  const run = async (payload: Record<string, unknown>) => {
     vi.mocked(verifyJwt).mockResolvedValueOnce({
-      payload: { act: { sub: COPILOT } },
+      payload,
       protectedHeader: { alg: 'RS256' },
       scopes: new Set(['inspect:read']),
     });
     const res = mockRes();
     const next = vi.fn();
     await authMiddleware(cfg)(mockReq('Bearer x'), res, next);
-    expect(res.statusCode).toBe(403);
-    expect(res.body).toMatchObject({ error: 'act_chain' });
+    return { res, next };
+  };
+
+  // OAuth Actor Profile §8.1/§8.2 (docs/actor-profile.md).
+  it('401 invalid_token when act is absent', async () => {
+    const { res } = await run({});
+    expect(res.statusCode).toBe(401);
+    expect(res.body).toEqual({ error: 'invalid_token' });
   });
 
-  it('403 act_chain when mcp-inspect is not outermost (wrong order — no allowed chain matches)', async () => {
-    vi.mocked(verifyJwt).mockResolvedValueOnce({
-      payload: { act: { sub: COPILOT, act: { sub: MCP_INSPECT } } },
-      protectedHeader: { alg: 'RS256' },
-      scopes: new Set(['inspect:read']),
-    });
-    const res = mockRes();
-    const next = vi.fn();
-    await authMiddleware(cfg)(mockReq('Bearer x'), res, next);
-    expect(res.statusCode).toBe(403);
-    expect(res.body).toMatchObject({ error: 'act_chain' });
+  it('401 invalid_token for an act object without iss (not actor-profile conformant)', async () => {
+    const { res } = await run({ act: { sub: MCP_INSPECT, act: { sub: COPILOT } } });
+    expect(res.statusCode).toBe(401);
   });
 
-  it('next() on the canonical depth-2 chain (no acr required)', async () => {
+  it('403 actor_unauthorized when mcp-inspect is not the outermost actor', async () => {
+    const { res, next } = await run({ act: hop(COPILOT, hop(MCP_INSPECT)) });
+    expect(res.statusCode).toBe(403);
+    expect(res.body).toEqual({ error: 'actor_unauthorized' });
+    expect(res.headers['www-authenticate']).toBe('Bearer realm="inspect-api", error="actor_unauthorized"');
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('accepts both read paths — they differ only in prior actors, which are audit-only', async () => {
+    expect((await run({ act: SPECIALIST_ACT })).next).toHaveBeenCalledOnce();
+  });
+
+  it('next() on the canonical read chain (no acr required)', async () => {
     vi.mocked(verifyJwt).mockResolvedValueOnce({
       payload: { act: FULL_ACT },
       protectedHeader: { alg: 'RS256' },

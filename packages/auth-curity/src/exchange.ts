@@ -85,6 +85,8 @@ const ERROR_MAP: Record<string, CurityAuthErrorCode> = {
   invalid_scope: 'invalid_scope',
   invalid_grant: 'invalid_grant',
   access_denied: 'access_denied',
+  // Actor Profile §9, emitted verbatim by the procedure's exact-code overload.
+  actor_unauthorized: 'actor_unauthorized',
   invalid_client: 'invalid_client',
 };
 

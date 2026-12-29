@@ -77,14 +77,15 @@ Browser ─https─▶ web (Next.js BFF) ─user token─▶ agent-copilot ─�
   (`inspect-api`/`ops-api`, in the separate `apis` namespace). Only the backend APIs
   hold Kubernetes credentials, behind minimal RBAC in `prod` (inspect-api: get/list
   pods + logs **and** get/list deployments; ops-api: patch deployments). inspect-api
-  accepts **two** actor chains (`expectedActorChains`/`chainMatchesAny`), both of
-  which include the gateway: `[mcp-inspect, agentgateway, agent-copilot]`
-  (copilot reads directly) and
-  `[mcp-inspect, agentgateway, agent-specialist, agent-copilot]`
-  (specialist reads while remediating).
-- **Resource servers enforce, in order:** Bearer → JWT valid → required scope →
-  `act` present → exact actor-chain (length + per-position SPIFFE-ID regex) →
-  (privileged tier) `acr=mfa` step-up. The role gate (`sre` for `ops:write`)
+  sees two chains — `[mcp-inspect, agentgateway, agent-copilot]` (copilot reads
+  directly) and `[mcp-inspect, agentgateway, agent-specialist, agent-copilot]`
+  (specialist reads while remediating) — but, per the OAuth Actor Profile, it
+  authorizes only the outermost actor (`mcp-inspect`); the rest is audit context.
+- **Resource servers enforce, in order:** Bearer → JWT valid → delegation per the
+  OAuth Actor Profile (`evaluateDelegatedToken`: conforming `act` with `iss`+`sub`
+  on every hop, depth ≤ 4 → else 401 `invalid_token`; allow-listed OUTERMOST actor
+  → else 403 `actor_unauthorized`) → required scope → (privileged tier) `acr=mfa`
+  step-up. See fact #40. The role gate (`sre` for `ops:write`)
   is enforced by Curity's procedure at exchange time.
 - **MCP transport is Streamable HTTP** (`@modelcontextprotocol/{client,server,node}@2`),
   stateless, protocol revision **2026-07-28 only** (no 2025 fallback — the absence is
@@ -414,17 +415,19 @@ Browser ─https─▶ web (Next.js BFF) ─user token─▶ agent-copilot ─�
       revision it negotiates. `make smoke-mcp-discovery` walks the chain;
       `make test-scripts` pins the config.
     - **The gateway inserts ONE position into every downstream `act` chain** — SPIFFE
-      ID `spiffe://demo.curity.local/ns/mcp/sa/agentgateway`. So inspect-api now expects
+      ID `spiffe://demo.curity.local/ns/mcp/sa/agentgateway`. So inspect-api sees
       `[mcp-inspect, agentgateway, agent-copilot]` (copilot direct) OR
       `[mcp-inspect, agentgateway, agent-specialist, agent-copilot]`; ops-api
       `[mcp-ops, agentgateway, agent-specialist, agent-copilot]`; mcp-ops
-      `[agentgateway, agent-specialist, agent-copilot]`. New Curity client
+      `[agentgateway, agent-specialist, agent-copilot]` — and each authorizes only
+      the first (outermost) entry (fact #40). New Curity client
       `agentgateway` (confidential, `client_secret_basic`; named after the workload,
       NOT after the `mcp-gateway` audience it fronts) is allowed to exchange
       `mcp-inspect`→`inspect:read` and `mcp-ops`→`ops:write`, with `allowedActor`
       pinned to the agentgateway SPIFFE ID.
-    - **The gateway does NOT enforce `acr`/step-up or match the `act` chain** — those
-      stay in the resource-server middleware (`auth-middleware.ts`). The RFC 9470
+    - **The gateway does NOT enforce `acr`/step-up** — that stays in the
+      resource-server middleware (`auth-middleware.ts`). It does apply the Actor
+      Profile's structural + outermost-actor checks as deny-only rules (fact #40). The RFC 9470
       step-up 401 still originates at mcp-ops/ops-api and passes back through the
       gateway. Source identity at the gateway is the JWT audience (`aud=mcp-gateway`),
       NOT mTLS SPIFFE identity. The Kubernetes Gateway API CRDs / `istio-waypoint`
@@ -1314,6 +1317,36 @@ Browser ─https─▶ web (Next.js BFF) ─user token─▶ agent-copilot ─�
       binds a token in the copilot pod and proves Bearer replay, a wrong-route
       proof and a replayed proof are all refused.
 
+40. **`act` follows the OAuth Actor Profile (draft-ietf-oauth-actor-profile-00;
+    condensed in `docs/actor-profile.md`), and that changed both issuance and
+    validation.** Every actor object is `{sub, iss, sub_profile}` — `iss` is the
+    namespace of `sub`, i.e. the SVID's own `iss`, the SPIRE OIDC issuer
+    `https://oidc-discovery.demo.curity.local` (the chart's default for
+    `global.spire.jwtIssuer`, now pinned explicitly in `k8s/spire/values.yaml`;
+    change one, change `SPIRE_JWT_ISSUER` in `token-exchange.js` and
+    `SPIRE_ACTOR_NAMESPACE` in `actor-profile.ts`). Things that bite:
+    - **Resource servers authorize ONLY the outermost actor** (`actorPolicy`,
+      `evaluateDelegatedToken`). Inner actors are prior-actor context, never an
+      authz input (§3.6.1) — the old exact-chain regexes are gone. What keeps the
+      chain honest is issuance: `allowedActor` + `may_act` at each exchange, and
+      Curity forwards inbound actor objects verbatim.
+    - **`may_act` now carries `iss`** and is compared as `(iss, sub)`; a mismatch is
+      `actor_unauthorized` (exact OAuth code via the 3-arg
+      `badRequestException(code, desc, true)`), not `invalid_request`. A login token
+      minted BEFORE this change has `may_act` without `iss` → its first exchange is
+      refused as unusable: users must sign in again after the procedures change.
+    - **An RFC 8693-only `act` (no `iss`) is rejected everywhere** — inbound at the
+      exchange (`invalid_request`) and at every RS (401). Same for depth > 4, an
+      `actor_token` that itself carries `act`, and an SVID whose `iss` is not SPIRE's.
+    - **Same actor twice ⇒ chain unchanged** (output-chain table row 1); this never
+      happens on today's paths but is implemented and tested.
+    - **The gateway's checks are deny-only CEL and fail open** (fact #27), and
+      answer a bare 403 where the profile says 401 `invalid_token`; they are a first
+      line. Both PRMs advertise `actor_profile_required: true`.
+    - Pinned by `scripts/test-token-exchange-procedure.mjs`,
+      `packages/auth-curity/src/actor-profile.test.ts`, each RS's middleware tests
+      and `scripts/test-mcp-discovery-config.sh`.
+
 ## Commands
 
 `make help` prints the canonical list. The ones that matter day-to-day:
@@ -1385,8 +1418,8 @@ exists when tsc reads it; don't remove that dependency.
 - **`.next/types/`** is auto-generated; keep it in `apps/web/tsconfig.json`'s
   `include` or typecheck loses Next.js route types.
 - **Resource servers share one middleware shape** (`src/auth-middleware.ts`).
-  Changing the actor-chain or step-up policy means updating `expectedActorChain`
-  / `requiredAcr` in the relevant `config.ts` *and* the Curity procedure policy.
+  Changing who may call a service means updating `actorPolicy` / `requiredAcr` in
+  the relevant `config.ts` *and* the Curity procedure policy (`allowedActor`/`mayAct`).
 
 ## Where to find more
 

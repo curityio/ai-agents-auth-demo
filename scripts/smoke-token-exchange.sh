@@ -21,9 +21,10 @@
 #   [5/5] negative: requesting scope=ops:write for aud=mcp-gateway → invalid_scope
 #         (copilot's claims policy allows only inspect:read for the gateway audience).
 #
-# Per-hop act.sub / act-chain enforcement lives in the resource-server middleware
-# (apps/*/src/auth-middleware.ts) and is exercised by unit tests + the A2A/step-up
-# smoke scripts (which assert the grown, gateway-including chain end to end).
+# Actor Profile enforcement (conforming act, outermost-actor authorization) lives in
+# the resource-server middleware (apps/*/src/auth-middleware.ts →
+# evaluateDelegatedToken) and is exercised by unit tests + the A2A/step-up smoke
+# scripts (which assert the grown, gateway-including chain end to end).
 #
 # Pre-reqs:
 #   - kubectl context points at the demo cluster; `make apply` + `make routing` ran.
@@ -167,9 +168,16 @@ AUD=$(read_claim aud)
 SCOPE=$(read_claim scope)
 [[ "$ACT_SUB" == "spiffe://demo.curity.local/ns/agents/sa/agent-copilot" ]] \
   || { red "act.sub mismatch: $ACT_SUB"; exit 1; }
+# OAuth Actor Profile §3.4: the actor object names the namespace of its sub.
+ACT_ISS=$(echo "$GATEWAY_BEARER" | cut -d. -f2 | python3 -c '
+import sys, base64, json
+s = sys.stdin.read().strip(); s += "=" * (-len(s) % 4)
+print(json.loads(base64.urlsafe_b64decode(s)).get("act", {}).get("iss", ""))')
+[[ "$ACT_ISS" == "https://oidc-discovery.demo.curity.local" ]] \
+  || { red "act.iss mismatch: ${ACT_ISS:-<absent>}"; exit 1; }
 [[ "$AUD" == *"mcp-gateway"* ]] || { red "aud mismatch: $AUD"; exit 1; }
 [[ "$SCOPE" == *"inspect:read"* ]] || { red "scope mismatch: $SCOPE"; exit 1; }
-green "  OK (act.sub=$ACT_SUB, aud=$AUD, scope=$SCOPE)"
+green "  OK (act.sub=$ACT_SUB, act.iss=$ACT_ISS, aud=$AUD, scope=$SCOPE)"
 
 # ----- [2/5] Positive: real read through the gateway (list_pods → 200 + pods) -----
 note "[2/5] Positive: tools/call list_pods through the gateway (REAL OBO hop)"

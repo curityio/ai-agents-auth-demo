@@ -1,3 +1,5 @@
+import { demoWorkloadActor, SPIRE_ACTOR_NAMESPACE, type ActorPolicy } from '@ai-agents-demo/auth-curity';
+
 export interface Config {
   port: number;
   curityIssuer: string;
@@ -5,14 +7,12 @@ export interface Config {
   expectedAudience: string;
   requiredScopes: string[];
   /**
-   * Required ordering of the `act` chain, OUTER → INNER (most recent first):
-   *   outer   = mcp-ops          (exchanged the token last)
-   *   next    = agentgateway
-   *   next    = agent-specialist
-   *   inner   = agent-copilot    (oldest)
-   * Each entry is a RegExp tested against that hop's `act.sub`.
+   * OAuth Actor Profile §8.2: the actor policy. Only the OUTERMOST actor is a
+   * principal — `mcp-ops`, the one workload that exchanges to ops-api. The rest of
+   * the chain (agentgateway ▸ agent-specialist ▸ agent-copilot) is prior-actor
+   * context: logged, never matched (§3.6.1).
    */
-  expectedActorChain: RegExp[];
+  actorPolicy: ActorPolicy;
   /** Target namespace for restart actions. RBAC further enforces this. */
   targetNamespace: string;
   /** RFC 9470: minimum `acr` the leaf token must carry (defense in depth — mcp-ops checks first). */
@@ -27,9 +27,6 @@ function required(name: string): string {
   return v;
 }
 
-const SPIFFE_ID = (ns: string, sa: string): RegExp =>
-  new RegExp(`^spiffe://demo\\.curity\\.local/ns/${ns}/sa/${sa}$`);
-
 export function loadConfig(): Config {
   return {
     port: Number(process.env.PORT ?? 8083),
@@ -37,12 +34,10 @@ export function loadConfig(): Config {
     curityJwksUri: required('CURITY_JWKS_URI'),
     expectedAudience: process.env.EXPECTED_AUDIENCE ?? 'ops-api',
     requiredScopes: (process.env.REQUIRED_SCOPES ?? 'ops:write').split(/\s+/).filter(Boolean),
-    expectedActorChain: [
-      SPIFFE_ID('mcp', 'mcp-ops'),
-      SPIFFE_ID('mcp', 'agentgateway'),
-      SPIFFE_ID('agents', 'agent-specialist'),
-      SPIFFE_ID('agents', 'agent-copilot'),
-    ],
+    actorPolicy: {
+      allowedActors: [demoWorkloadActor('mcp', 'mcp-ops')],
+      trustedActorIssuers: [SPIRE_ACTOR_NAMESPACE],
+    },
     targetNamespace: process.env.TARGET_NAMESPACE ?? 'prod',
     requiredAcr: process.env.REQUIRED_ACR ?? 'mfa',
     resourceMetadataUrl:

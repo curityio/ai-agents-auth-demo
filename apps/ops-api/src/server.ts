@@ -103,7 +103,7 @@ async function main(): Promise<void> {
         required_scopes: cfg.requiredScopes,
         required_acr: cfg.requiredAcr,
         target_namespace: cfg.targetNamespace,
-        expected_actor_chain: cfg.expectedActorChain.map((re) => re.source),
+        allowed_actors: cfg.actorPolicy.allowedActors,
       }),
     );
   });

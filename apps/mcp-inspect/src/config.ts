@@ -1,3 +1,5 @@
+import { demoWorkloadActor, SPIRE_ACTOR_NAMESPACE, type ActorPolicy } from '@ai-agents-demo/auth-curity';
+
 export interface Config {
   port: number;
   curityIssuer: string;
@@ -6,8 +8,11 @@ export interface Config {
   requiredScopes: string[];
   /** RFC 9728 document URL, advertised in `WWW-Authenticate` on scope challenges. */
   resourceMetadataUrl: string;
-  /** Compiled regex matching allowed inbound actor SPIFFE IDs. */
-  actorPattern: RegExp;
+  /**
+   * OAuth Actor Profile §8.2: the actor policy. Only the OUTERMOST actor is a
+   * principal — `agentgateway`, which fronts every MCP call.
+   */
+  actorPolicy: ActorPolicy;
   // mcp-inspect is also a confidential client (exchange to inspect-api).
   curityTokenEndpoint: string;
   clientId: string;
@@ -36,13 +41,13 @@ export function loadConfig(): Config {
     resourceMetadataUrl:
       process.env.RESOURCE_METADATA_URL ??
       'https://mcp-gateway.localtest.me/.well-known/oauth-protected-resource/inspect/mcp',
-    // The immediate (outermost) actor calling mcp-inspect is now the
-    // agentgateway (mcp ns) — all agent traffic is fronted by it. The deeper
-    // chain (copilot / specialist) is validated downstream by inspect-api's full
-    // expectedActorChains. See k8s/workloads/agentgateway*.yaml.
-    actorPattern: new RegExp(
-      process.env.ACTOR_PATTERN ?? '^spiffe://demo\\.curity\\.local/ns/mcp/sa/agentgateway$',
-    ),
+    // The outermost actor calling mcp-inspect is the agentgateway — all agent
+    // traffic is fronted by it. The agent(s) beneath it (copilot, or specialist ▸
+    // copilot) are prior-actor context, audit only (Actor Profile §3.6.1, §8.2).
+    actorPolicy: {
+      allowedActors: [demoWorkloadActor('mcp', 'agentgateway')],
+      trustedActorIssuers: [SPIRE_ACTOR_NAMESPACE],
+    },
     curityTokenEndpoint: required('CURITY_TOKEN_ENDPOINT'),
     clientId: process.env.CURITY_CLIENT_ID ?? 'mcp-inspect',
     clientSecret: required('CURITY_CLIENT_SECRET'),

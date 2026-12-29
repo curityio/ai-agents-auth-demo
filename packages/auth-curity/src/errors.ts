@@ -1,5 +1,10 @@
 export type CurityAuthErrorCode =
   | 'access_denied'
+  /**
+   * OAuth Actor Profile §9: actor policy prohibits the request or the required
+   * delegation relationship cannot be confirmed (e.g. a `may_act` mismatch).
+   */
+  | 'actor_unauthorized'
   /** AS metadata says client_id_metadata_document_supported is not true; the agents have no other registration path. */
   | 'cimd_unsupported'
   | 'discovery_failed'

@@ -1,3 +1,5 @@
+import { demoWorkloadActor, SPIRE_ACTOR_NAMESPACE, type ActorPolicy } from '@ai-agents-demo/auth-curity';
+
 export interface Config {
   port: number;
   curityIssuer: string;
@@ -5,10 +7,11 @@ export interface Config {
   expectedAudience: string;
   requiredScopes: string[];
   /**
-   * Required ordering of the inbound `act` chain, OUTER → INNER.
-   *   outer = agentgateway, middle = agent-specialist, inner = agent-copilot
+   * OAuth Actor Profile §8.2: the actor policy. Only the OUTERMOST actor is a
+   * principal — `agentgateway`, which fronts every MCP call. The specialist ▸
+   * copilot beneath it is prior-actor context: logged, never matched (§3.6.1).
    */
-  expectedActorChain: RegExp[];
+  actorPolicy: ActorPolicy;
   /** Target namespace for restart actions; forwarded to ops-api. */
   targetNamespace: string;
   /**
@@ -81,12 +84,6 @@ function required(name: string): string {
   return v;
 }
 
-const SPIFFE_AGENT = (name: string): RegExp =>
-  new RegExp(`^spiffe://demo\\.curity\\.local/ns/agents/sa/${name}$`);
-
-const SPIFFE_ID = (ns: string, sa: string): RegExp =>
-  new RegExp(`^spiffe://demo\\.curity\\.local/ns/${ns}/sa/${sa}$`);
-
 export function loadConfig(): Config {
   return {
     port: Number(process.env.PORT ?? 8080),
@@ -94,11 +91,10 @@ export function loadConfig(): Config {
     curityJwksUri: required('CURITY_JWKS_URI'),
     expectedAudience: process.env.EXPECTED_AUDIENCE ?? 'mcp-ops',
     requiredScopes: (process.env.REQUIRED_SCOPES ?? 'ops:write').split(/\s+/).filter(Boolean),
-    expectedActorChain: [
-      SPIFFE_ID('mcp', 'agentgateway'),
-      SPIFFE_AGENT('agent-specialist'),
-      SPIFFE_AGENT('agent-copilot'),
-    ],
+    actorPolicy: {
+      allowedActors: [demoWorkloadActor('mcp', 'agentgateway')],
+      trustedActorIssuers: [SPIRE_ACTOR_NAMESPACE],
+    },
     targetNamespace: process.env.TARGET_NAMESPACE ?? 'prod',
     toolRequiredRoles: parseToolRequiredRoles(process.env.TOOL_REQUIRED_ROLES),
     requiredAcr: process.env.REQUIRED_ACR ?? 'mfa',

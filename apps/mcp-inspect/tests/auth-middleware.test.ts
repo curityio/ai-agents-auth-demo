@@ -2,7 +2,9 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Request, Response } from 'express';
 
 const verifyJwt = vi.fn();
-vi.mock('@ai-agents-demo/auth-curity', () => ({
+vi.mock('@ai-agents-demo/auth-curity', async () => ({
+  // The Actor Profile evaluation is pure; exercise the real one.
+  ...(await vi.importActual<typeof import('@ai-agents-demo/auth-curity')>('@ai-agents-demo/auth-curity')),
   verifyJwt: (...args: unknown[]) => verifyJwt(...args),
   // No-op stand-in: the real decorator is a no-op when there is no active span,
   // and these unit tests run with no OTel SDK started. Must be present or the
@@ -28,7 +30,10 @@ const cfg: Config = {
   requiredScopes: ['inspect:read'],
   resourceMetadataUrl:
     'https://mcp-inspect.localtest.me/.well-known/oauth-protected-resource',
-  actorPattern: /^spiffe:\/\/demo\.curity\.local\/ns\/mcp\/sa\/agentgateway$/,
+  actorPolicy: {
+    allowedActors: [{ iss: 'https://oidc-discovery.demo.curity.local', sub: 'spiffe://demo.curity.local/ns/mcp/sa/agentgateway' }],
+    trustedActorIssuers: ['https://oidc-discovery.demo.curity.local'],
+  },
   curityTokenEndpoint: 'https://curity.localtest.me/oauth/v2/oauth-token',
   clientId: 'mcp-inspect',
   clientSecret: 'test',
@@ -72,7 +77,7 @@ beforeEach(() => {
 describe('mcp-inspect authMiddleware', () => {
   it('passes when act.sub is the agentgateway and scope is satisfied', async () => {
     verifyJwt.mockResolvedValue({
-      payload: { sub: 'alice', act: { sub: 'spiffe://demo.curity.local/ns/mcp/sa/agentgateway' } },
+      payload: { sub: 'alice', act: { sub: 'spiffe://demo.curity.local/ns/mcp/sa/agentgateway', iss: 'https://oidc-discovery.demo.curity.local' } },
       protectedHeader: {},
       scopes: new Set(['inspect:read']),
     });
@@ -90,7 +95,7 @@ describe('mcp-inspect authMiddleware', () => {
       payload: {
         sub: 'alice',
         client_id: 'agentgateway',
-        act: { sub: 'spiffe://demo.curity.local/ns/mcp/sa/agentgateway' },
+        act: { sub: 'spiffe://demo.curity.local/ns/mcp/sa/agentgateway', iss: 'https://oidc-discovery.demo.curity.local' },
       },
       protectedHeader: {},
       scopes: new Set(['inspect:read']),
@@ -132,9 +137,9 @@ describe('mcp-inspect authMiddleware', () => {
     expect(peek()._status).toBe(401);
   });
 
-  it('rejects when act.sub does not match the actor pattern', async () => {
+  it('rejects with 403 actor_unauthorized when the outermost actor is not the gateway', async () => {
     verifyJwt.mockResolvedValue({
-      payload: { sub: 'alice', act: { sub: 'spiffe://demo.curity.local/ns/other/sa/whatever' } },
+      payload: { sub: 'alice', act: { sub: 'spiffe://demo.curity.local/ns/other/sa/whatever', iss: 'https://oidc-discovery.demo.curity.local' } },
       protectedHeader: {},
       scopes: new Set(['inspect:read']),
     });
@@ -147,7 +152,7 @@ describe('mcp-inspect authMiddleware', () => {
 
   it('rejects when required scope is missing', async () => {
     verifyJwt.mockResolvedValue({
-      payload: { sub: 'alice', act: { sub: 'spiffe://demo.curity.local/ns/mcp/sa/agentgateway' } },
+      payload: { sub: 'alice', act: { sub: 'spiffe://demo.curity.local/ns/mcp/sa/agentgateway', iss: 'https://oidc-discovery.demo.curity.local' } },
       protectedHeader: {},
       scopes: new Set(['ops:read']),
     });
@@ -162,7 +167,7 @@ describe('mcp-inspect authMiddleware', () => {
   // document too, so a client can reach the AS from the 403 without a prior 401.
   it('advertises scope and resource_metadata on the insufficient_scope challenge', async () => {
     verifyJwt.mockResolvedValue({
-      payload: { sub: 'alice', act: { sub: 'spiffe://demo.curity.local/ns/mcp/sa/agentgateway' } },
+      payload: { sub: 'alice', act: { sub: 'spiffe://demo.curity.local/ns/mcp/sa/agentgateway', iss: 'https://oidc-discovery.demo.curity.local' } },
       protectedHeader: {},
       scopes: new Set(['ops:read']),
     });
@@ -210,6 +215,21 @@ describe('mcp-inspect authMiddleware', () => {
     const c = parseChallenge(headers['www-authenticate']);
     expect(c.error_description).toBe("invalid_token: unknown 'kid' in header");
     expect(c.resource_metadata).toBe(cfg.resourceMetadataUrl);
+  });
+
+  // OAuth Actor Profile §3.4/§8.1: an act object without iss conforms to RFC 8693 only.
+  it('rejects an act object without iss with 401 invalid_token', async () => {
+    verifyJwt.mockResolvedValue({
+      payload: { sub: 'alice', act: { sub: 'spiffe://demo.curity.local/ns/mcp/sa/agentgateway' } },
+      protectedHeader: {},
+      scopes: new Set(['inspect:read']),
+    });
+    const next = vi.fn();
+    const { res, peek, headers } = mockRes();
+    await authMiddleware(cfg)(baseReq, res, next);
+    expect(next).not.toHaveBeenCalled();
+    expect(peek()._status).toBe(401);
+    expect(parseChallenge(headers['www-authenticate']).error).toBe('invalid_token');
   });
 
   it('401 for a missing act.sub advertises resource_metadata', async () => {
