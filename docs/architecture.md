@@ -38,13 +38,13 @@ These ride on top of Istio Ambient **mTLS** (transport identity) and Kubernetes
 | **agent-specialist** | `agents` | 8082 | Privileged **LLM agent** (Vercel AI SDK). Exposes an A2A endpoint that takes a natural-language remediation goal. Discovers each route's authorization server the same way the copilot does, then acquires **two** `aud=mcp-gateway` tokens — `ops:write` first (the role + scope gate), then `inspect:read` — and reaches both MCP servers **through the agentgateway** (`/ops/mcp` + `/inspect/mcp`), running a tool-using LLM loop to inspect, act, and verify (`get_deployment` to read; `restart_deployment`/`set_deployment_image`/`scale_deployment` to write). All authz gates fire **outside** the LLM loop: the `ops:write` exchange (role + scope gate) and the `acr=mfa` step-up pre-check both run **before** the model is ever invoked. Its RFC 9470 challenge is built from what discovery learned about the ops route (the PRM's `acr_values_supported`, the selected scope, the PRM URL), not from configuration. Like the copilot, its model calls are exchanged to `aud=llm-gateway`/`scope=llm:invoke` and routed through agentgateway's `/llm` route. |
 | **mcp-inspect** | `mcp` | 8080 | MCP server (Streamable HTTP, revision 2026-07-28 only), read tier. Validates the OBO token, then exchanges it again to call `inspect-api`. Thin client — holds no data and no cluster credentials. |
 | **mcp-ops** | `mcp` | 8080 | MCP server (same transport + revision as above), privileged tier. Validates the OBO token (incl. step-up), then exchanges it to call `ops-api`. Thin client. |
-| **inspect-api** | `apis` | 8084 | Resource server backing the read tier. Validates the token (accepting **two** actor chains — copilot reading directly, or specialist reading while remediating), then reads pods/logs and deployment state from the `prod` namespace via its own narrowly-scoped Kubernetes RBAC (`get,list` on pods and deployments). |
-| **ops-api** | `apis` | 8083 | Resource server backing the privileged tier. Validates the token (full actor chain + step-up), then `patch`es deployments in `prod` via its own RBAC. |
+| **inspect-api** | `apis` | 8084 | Resource server backing the read tier. Validates the token (Actor Profile: conforming `act`, outermost actor `mcp-inspect`; the copilot-direct and specialist-remediating chains beneath it are audit context), then reads pods/logs and deployment state from the `prod` namespace via its own narrowly-scoped Kubernetes RBAC (`get,list` on pods and deployments). |
+| **ops-api** | `apis` | 8083 | Resource server backing the privileged tier. Validates the token (Actor Profile: conforming `act`, outermost actor `mcp-ops` + step-up), then `patch`es deployments in `prod` via its own RBAC. |
 | **Curity Identity Server** | `curity` | 8443 | The **sole** token issuer. OIDC for the user; RFC 8693 token exchange for every agent/MCP hop; hosts the SPIFFE-aware token-exchange procedure. |
 | **SPIRE** (server/agent/CSI) | `spire*` | — | Issues and rotates SPIFFE JWT-SVIDs (5-minute TTL) to every workload via a `spiffe-helper` sidecar. |
 | **Istio Ambient** (ztunnel/cni/istiod) | `istio-system` | — | Transparent ztunnel L4 mTLS for all in-mesh traffic. |
 | **Istio edge gateway** | `istio-ingress` | 80/443 | Terminates TLS for `app`/`curity`/`grafana`, the two agents' CIMD hosts (`copilot`/`specialist`), the two MCP hosts (`mcp-ops`/`mcp-inspect`, so their RFC 9728 metadata is browsable) and `mcp-gateway` (the MCP front door, which the agents call by that public name); the single ingress into the cluster. |
-| **agentgateway** (+ co-located `exchange-shim`) | `mcp` | 8080 | The MCP front door for BOTH MCP servers, **and** the LLM egress gateway. Three path-scoped routes on one listener: `/inspect/mcp` → mcp-inspect, `/ops/mcp` → mcp-ops, `/llm` → the configured LLM provider. For MCP: answers unauthenticated calls with a 401 naming its per-route RFC 9728 document (`resource`, `scopes_supported`; the ops route adds `acr_values_supported`) — the document the agents discover the authorization server from — validates the caller's `aud=mcp-gateway` JWT, applies **coarse per-tier scope authz** (per-route `ops:write`/`inspect:read`) and filters `tools/list` by that tier scope. Its MCP-layer policy does *not* split ops tools by role (that would hide the tool from `tools/list`); two HTTP-layer `authorization` rules instead deny `set_deployment_image` without the `sre` role (keyed on `mcp.tool.name`) and any explicit namespace other than `prod` (`mcp.tool.arguments.namespace`), both parsed from the tools/call body, with mcp-ops remaining the authoritative role check. For each tool-call it drives an `extAuthz` call to the co-located `exchange-shim` (`:8090`, same pod), which performs the RFC 8693 OBO exchange using the gateway's SPIFFE JWT-SVID as the `actor_token` and swaps the narrowed downstream token onto the request. Inserts one `act` position (`…/ns/mcp/sa/agentgateway`). Does *not* enforce the `act` chain or step-up (those stay in the resource-server middleware). For `/llm`: validates a separate `aud=llm-gateway` JWT, requires `llm:invoke`, and injects the **only** upstream LLM provider API key in the system (`backendAuth.key`) — no shim, no `act`-chain (the provider is outside the trust domain, so there is no downstream workload to nest). The provider block is generated from `.demo.env`; see `llm-providers.md`. |
+| **agentgateway** (+ co-located `exchange-shim`) | `mcp` | 8080 | The MCP front door for BOTH MCP servers, **and** the LLM egress gateway. Three path-scoped routes on one listener: `/inspect/mcp` → mcp-inspect, `/ops/mcp` → mcp-ops, `/llm` → the configured LLM provider. For MCP: answers unauthenticated calls with a 401 naming its per-route RFC 9728 document (`resource`, `scopes_supported`; the ops route adds `acr_values_supported`) — the document the agents discover the authorization server from — validates the caller's `aud=mcp-gateway` JWT, applies **coarse per-tier scope authz** (per-route `ops:write`/`inspect:read`) and filters `tools/list` by that tier scope. Its MCP-layer policy does *not* split ops tools by role (that would hide the tool from `tools/list`); two HTTP-layer `authorization` rules instead deny `set_deployment_image` without the `sre` role (keyed on `mcp.tool.name`) and any explicit namespace other than `prod` (`mcp.tool.arguments.namespace`), both parsed from the tools/call body, with mcp-ops remaining the authoritative role check. For each tool-call it drives an `extAuthz` call to the co-located `exchange-shim` (`:8090`, same pod), which performs the RFC 8693 OBO exchange using the gateway's SPIFFE JWT-SVID as the `actor_token` and swaps the narrowed downstream token onto the request. Inserts one `act` position (`…/ns/mcp/sa/agentgateway`). Applies the OAuth Actor Profile's structural and outermost-actor checks to its own inbound tokens as deny-only rules (first line, fails open); step-up stays in the resource-server middleware. For `/llm`: validates a separate `aud=llm-gateway` JWT, requires `llm:invoke`, and injects the **only** upstream LLM provider API key in the system (`backendAuth.key`) — no shim and no further nesting (the provider is outside the trust domain, so there is no downstream workload); the inbound `act` must still conform and name one of the two agents. The provider block is generated from `.demo.env`; see `llm-providers.md`. |
 | **OTel Collector → Tempo → Grafana** | `telemetry` | — | Distributed tracing. Identity attributes ride on the spans so the whole OBO chain is visible in one trace. |
 | **prod** sample workloads | `prod` | — | Two sample deployments, `order-service` and `checkout-service` (busybox), that the copilot observes and the specialist restarts, scales or re-images. |
 
@@ -366,13 +366,13 @@ guess about who lacked permission.
 | Curity (client auth) | the two agents' published signing keys | each agent's self-hosted **CIMD** metadata doc + JWKS, fetched over the mkcert-trusted gateway, used to verify the `private_key_jwt` assertion |
 | Curity | the user | OIDC login (HTML form + TOTP) |
 | the two agents (as MCP clients) | the authorization server an MCP server names in its RFC 9728 document | only if it equals the Curity issuer the agent already trusts (`allowedAuthorizationServers`), is HTTPS, echoes its issuer in RFC 8414 metadata and advertises CIMD support — otherwise discovery fails closed and no token is sent anywhere |
-| Each resource server | the OBO actor chain | per-position SPIFFE-ID regex over the nested `act` claim |
+| Each resource server | the OBO actor chain | OAuth Actor Profile: conforming `act` (`iss` + `sub` on every hop, depth ≤ 4) and an allow-listed **outermost** actor `(act.iss, act.sub)`; inner actors are audit context only (`docs/actor-profile.md`) |
 | ztunnel (Ambient) | peer workloads | Istio mTLS (istiod-issued certs — a distinct trust domain from SPIRE, but the same shared root) |
 | exchange-shim (for agentgateway) | that a DPoP-bound `aud=mcp-gateway` token is presented by the key it is bound to | RFC 9449 proof verified against the token's `cnf.jkt`: method, the route's static public URL, `ath`, `iat` window, `jti` replay — enforced only for bound tokens, before the exchange cache |
 | ztunnel at `mcp-inspect`/`mcp-ops` (Istio ambient L4) | the caller's **mesh** identity | `AuthorizationPolicy` with a workload `selector` allowing only `cluster.local/ns/mcp/sa/agentgateway` and `cluster.local/ns/web/sa/web` (`k8s/istio/mcp-l4-authz.yaml`) — identity only, no token or path conditions, because ztunnel cannot evaluate L7 |
 | `apis-waypoint` (Istio ambient L7, in front of `inspect-api`/`ops-api`) | the calling MCP server's **mesh** identity + the Curity JWT | `RequestAuthentication` (Curity JWKS) + per-Service `AuthorizationPolicy` pinning `source.principals` to `cluster.local/ns/mcp/sa/mcp-inspect` / `mcp-ops` and the token's audience + scope (`k8s/istio/apis-l7-authz.yaml`) — the one place an mTLS identity, not a JWT claim, is an authz input |
 | inspect-api / ops-api | their own right to touch the cluster | Kubernetes RBAC — a Role/RoleBinding in `prod` bound to their `apis`-namespace ServiceAccounts |
-| agentgateway (`/llm`) | the caller is a Curity-authorized human-on-behalf-of request | `aud=llm-gateway` JWT + `llm:invoke` scope — **not** an actor chain, since the request terminates at the LLM provider rather than another workload |
+| agentgateway (`/llm`) | the caller is a Curity-authorized human-on-behalf-of request | `aud=llm-gateway` JWT + `llm:invoke` scope + an outermost actor that is one of the two agents (Actor Profile deny rules); no downstream exchange, since the request terminates at the LLM provider |
 | LLM provider | the request came from agentgateway | a static API key (`backendAuth.key`) injected only at the gateway; the agents never possess it |
 
 **Two identity systems at different layers, one shared root of trust.** Istio
@@ -401,8 +401,8 @@ the same middleware shape (`apps/{mcp-ops,ops-api,…}/src/auth-middleware.ts`):
 | **Bearer present** | ✅ | ✅ |
 | **JWT valid** (sig/iss/aud/exp) | ✅ aud `mcp-inspect` / `inspect-api` | ✅ aud `mcp-ops` / `ops-api` |
 | **Required scope** | `inspect:read` | `ops:write` |
-| **`act` chain present** | ✅ (no direct user call) | ✅ |
-| **Exact chain length + order** | `[obs-mcp, agentgateway, copilot]` **or** `[obs-mcp, agentgateway, specialist, copilot]` (inspect-api — multi-chain) | `[ops-mcp, agentgateway, specialist, copilot]` (ops-api) |
+| **Conforming `act`** (Actor Profile §8.1: `iss`+`sub` per hop, depth ≤ 4) | ✅ else 401 `invalid_token` | ✅ else 401 `invalid_token` |
+| **Outermost actor** (§8.2) | `agentgateway` (mcp-inspect) / `mcp-inspect` (inspect-api) | `agentgateway` (mcp-ops) / `mcp-ops` (ops-api) — else 403 `actor_unauthorized` |
 | **RFC 9470 step-up** (`acr=mfa`) | — (read is unprivileged) | ✅ at **both** hops (defense in depth) |
 | **Role gate** (`sre`/`oncall` for `ops:write`) | — | ✅ Curity gates `ops:write` on `sre` OR `oncall` at exchange time; the finer `set_deployment_image` = `sre`-only split is denied first by the gateway's HTTP-layer `authorization` rule (`Mcp-Name`, fails open without a `roles` claim) and authoritatively at **mcp-ops** |
 | **Kubernetes RBAC** | `get`/`list` pods + pods/log **and** `get`/`list` deployments in `prod` | `patch` deployments in `prod` |
@@ -440,11 +440,13 @@ Boundary properties worth calling out:
   the caller's token as subject, and a **server-derived** per-backend audience/scope
   (from an allow-list, never caller-supplied) — and hands back the narrowed token the
   gateway swaps onto the request. This inserts one `act` position
-  (`…/ns/mcp/sa/agentgateway`). It deliberately does **not** enforce the `act`
-  chain or step-up — those stay in the resource-server middleware below, because the
-  gateway's generic deny cannot carry the RFC 9470 `WWW-Authenticate` challenge the
-  step-up flow needs, nor match the nested `act.act.sub` chain (the step-up 401 still
-  originates at mcp-ops/ops-api and passes back through the gateway).
+  (`…/ns/mcp/sa/agentgateway`). It checks its inbound `act` against the OAuth
+  Actor Profile with deny-only CEL rules (conforming hops, depth ≤ 4, allow-listed
+  outermost actor) but does **not** enforce step-up — that stays in the
+  resource-server middleware below, because the gateway's generic deny cannot carry
+  the RFC 9470 `WWW-Authenticate` challenge (nor the profile's 401/`actor_unauthorized`
+  distinction — its refusals are a bare 403). The step-up 401 still originates at
+  mcp-ops/ops-api and passes back through the gateway.
 - **apis-tier waypoint (caller-identity pinning).** `inspect-api` and `ops-api` opt
   into an Istio ambient waypoint (`istio.io/use-waypoint: apis-waypoint`,
   `k8s/istio/apis-l7-authz.yaml`). It validates the Curity JWT and does a coarse
@@ -499,9 +501,12 @@ Boundary properties worth calling out:
   audience*, so `agent-copilot` cannot obtain `ops:write` for the read-only
   `mcp-inspect` audience even though it legitimately needs `ops:write`
   when forwarding to `agent-specialist`.
-- **Chain integrity.** The nested `act` chain is pinned per position. A
-  truncated or spliced chain (e.g. presenting a mid-chain token directly to a
-  deeper server) fails the length/order check.
+- **Chain integrity.** Each resource server authorizes only its immediate
+  (outermost) actor, so a mid-chain token presented directly to a deeper server
+  fails with `actor_unauthorized`. The shape of the chain beneath is guaranteed
+  where it is minted: Curity's `allowedActor` + `may_act` gates refuse any
+  exchange by an unexpected workload, and Curity preserves inbound actor objects
+  verbatim (OAuth Actor Profile §5).
 - **Least-privilege blast radius.** Only `inspect-api`/`ops-api` hold cluster
   credentials, scoped to one namespace and a handful of verbs. Compromising a
   thin MCP server yields no standing cluster access.

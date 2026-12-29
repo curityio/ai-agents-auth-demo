@@ -11,8 +11,13 @@ vi.mock('@ai-agents-demo/auth-curity', async () => {
   };
 });
 
-import { verifyJwt, CurityAuthError } from '@ai-agents-demo/auth-curity';
-import { authMiddleware, walkActChain } from '../src/auth-middleware.js';
+import {
+  verifyJwt,
+  CurityAuthError,
+  demoWorkloadActor,
+  SPIRE_ACTOR_NAMESPACE,
+} from '@ai-agents-demo/auth-curity';
+import { authMiddleware } from '../src/auth-middleware.js';
 import type { Config } from '../src/config.js';
 
 const cfg: Config = {
@@ -21,11 +26,10 @@ const cfg: Config = {
   curityJwksUri: 'https://curity.localtest.me/oauth/v2/oauth-anonymous/jwks',
   expectedAudience: 'mcp-ops',
   requiredScopes: ['ops:write'],
-  expectedActorChain: [
-    /^spiffe:\/\/demo\.curity\.local\/ns\/mcp\/sa\/agentgateway$/,
-    /^spiffe:\/\/demo\.curity\.local\/ns\/agents\/sa\/agent-specialist$/,
-    /^spiffe:\/\/demo\.curity\.local\/ns\/agents\/sa\/agent-copilot$/,
-  ],
+  actorPolicy: {
+    allowedActors: [demoWorkloadActor('mcp', 'agentgateway')],
+    trustedActorIssuers: [SPIRE_ACTOR_NAMESPACE],
+  },
   targetNamespace: 'prod',
   toolRequiredRoles: { set_deployment_image: ['sre'] },
   requiredAcr: 'mfa',
@@ -42,6 +46,10 @@ const GATEWAY = 'spiffe://demo.curity.local/ns/mcp/sa/agentgateway';
 const SPECIALIST = 'spiffe://demo.curity.local/ns/agents/sa/agent-specialist';
 const COPILOT = 'spiffe://demo.curity.local/ns/agents/sa/agent-copilot';
 const STRANGER = 'spiffe://demo.curity.local/ns/agents/sa/agent-rogue';
+/** Actor-profile-conformant hop (§3.4: sub + iss). */
+const hop = (sub: string, act?: unknown) => ({ sub, iss: SPIRE_ACTOR_NAMESPACE, ...(act ? { act } : {}) });
+/** The chain mcp-ops receives: agentgateway ▸ agent-specialist ▸ agent-copilot. */
+const CHAIN = hop(GATEWAY, hop(SPECIALIST, hop(COPILOT)));
 
 function mockRes() {
   const res = {
@@ -81,26 +89,6 @@ function parseChallenge(header: string | undefined): Record<string, string> {
   return out;
 }
 
-describe('walkActChain', () => {
-  it('returns [] for non-object input', () => {
-    expect(walkActChain(undefined)).toEqual([]);
-    expect(walkActChain(null)).toEqual([]);
-    expect(walkActChain('string')).toEqual([]);
-  });
-
-  it('returns depth-1 chain', () => {
-    expect(walkActChain({ sub: COPILOT })).toEqual([COPILOT]);
-  });
-
-  it('returns depth-2 chain in outer→inner order', () => {
-    expect(walkActChain({ sub: SPECIALIST, act: { sub: COPILOT } })).toEqual([SPECIALIST, COPILOT]);
-  });
-
-  it('stops at first node missing string sub', () => {
-    expect(walkActChain({ sub: SPECIALIST, act: { not_sub: 'x' } })).toEqual([SPECIALIST]);
-  });
-});
-
 describe('authMiddleware', () => {
   // Braces matter: `mockReset()` returns the mock, and vitest treats a function
   // returned from a beforeEach hook as an after-test cleanup — it would then CALL
@@ -132,7 +120,7 @@ describe('authMiddleware', () => {
 
   it('403 insufficient_scope when ops:write missing', async () => {
     vi.mocked(verifyJwt).mockResolvedValueOnce({
-      payload: { act: { sub: GATEWAY, act: { sub: SPECIALIST, act: { sub: COPILOT } } } },
+      payload: { act: CHAIN },
       protectedHeader: { alg: 'RS256' },
       scopes: new Set(['inspect:read']),
     });
@@ -144,62 +132,54 @@ describe('authMiddleware', () => {
     expect(next).not.toHaveBeenCalled();
   });
 
-  it('403 act_required when act claim absent', async () => {
+  const run = async (payload: Record<string, unknown>) => {
     vi.mocked(verifyJwt).mockResolvedValueOnce({
-      payload: {},
+      payload,
       protectedHeader: { alg: 'RS256' },
       scopes: new Set(['ops:write']),
     });
     const res = mockRes();
     const next = vi.fn();
     await authMiddleware(cfg)(mockReq('Bearer x'), res, next);
-    expect(res.statusCode).toBe(403);
-    expect(res.body).toMatchObject({ error: 'act_required' });
+    return { res, next };
+  };
+
+  // OAuth Actor Profile §8.1/§8.2 (docs/actor-profile.md).
+  it('401 invalid_token when the act claim is absent (delegated access only)', async () => {
+    const { res, next } = await run({ acr: 'mfa' });
+    expect(res.statusCode).toBe(401);
+    expect(res.body).toEqual({ error: 'invalid_token' });
+    expect(parseChallenge(res.headers['www-authenticate']).resource_metadata).toBe(cfg.resourceMetadataUrl);
+    expect(next).not.toHaveBeenCalled();
   });
 
-  it('403 act_chain_length when chain too short (flat fallback)', async () => {
-    vi.mocked(verifyJwt).mockResolvedValueOnce({
-      payload: { act: { sub: COPILOT } },
-      protectedHeader: { alg: 'RS256' },
-      scopes: new Set(['ops:write']),
-    });
-    const res = mockRes();
-    const next = vi.fn();
-    await authMiddleware(cfg)(mockReq('Bearer x'), res, next);
-    expect(res.statusCode).toBe(403);
-    expect(res.body).toMatchObject({ error: 'act_chain_length' });
+  it('401 invalid_token for an RFC 8693-only act (no iss)', async () => {
+    const { res } = await run({ act: { sub: GATEWAY, act: { sub: SPECIALIST } }, acr: 'mfa' });
+    expect(res.statusCode).toBe(401);
+    expect(parseChallenge(res.headers['www-authenticate']).error).toBe('invalid_token');
   });
 
-  it('403 act_chain_order when specialist is on the inside', async () => {
-    vi.mocked(verifyJwt).mockResolvedValueOnce({
-      payload: { act: { sub: GATEWAY, act: { sub: COPILOT, act: { sub: SPECIALIST } } } },
-      protectedHeader: { alg: 'RS256' },
-      scopes: new Set(['ops:write']),
-    });
-    const res = mockRes();
-    const next = vi.fn();
-    await authMiddleware(cfg)(mockReq('Bearer x'), res, next);
+  it('403 actor_unauthorized when the outermost actor is not agentgateway (gateway bypassed)', async () => {
+    const { res } = await run({ act: hop(SPECIALIST, hop(COPILOT)), acr: 'mfa' });
     expect(res.statusCode).toBe(403);
-    expect(res.body).toMatchObject({ error: 'act_chain_order', position: 1 });
+    expect(res.body).toEqual({ error: 'actor_unauthorized' });
   });
 
-  it('403 act_chain_unknown when an actor is not in the expected chain', async () => {
-    vi.mocked(verifyJwt).mockResolvedValueOnce({
-      payload: { act: { sub: GATEWAY, act: { sub: STRANGER, act: { sub: COPILOT } } } },
-      protectedHeader: { alg: 'RS256' },
-      scopes: new Set(['ops:write']),
-    });
-    const res = mockRes();
-    const next = vi.fn();
-    await authMiddleware(cfg)(mockReq('Bearer x'), res, next);
+  it('403 actor_unauthorized for an unknown outermost actor — and no actor id in the response', async () => {
+    const { res } = await run({ act: hop(STRANGER, hop(COPILOT)), acr: 'mfa' });
     expect(res.statusCode).toBe(403);
-    expect(res.body).toMatchObject({ error: 'act_chain_unknown', position: 1, sub: STRANGER });
+    expect(JSON.stringify(res.body) + res.headers['www-authenticate']).not.toContain('rogue');
   });
 
-  it('calls next() on the canonical depth-3 chain', async () => {
+  it('inner actors are prior-actor context: an unexpected INNER actor does not decide access here', async () => {
+    const { next } = await run({ act: hop(GATEWAY, hop(STRANGER, hop(COPILOT))), acr: 'mfa' });
+    expect(next).toHaveBeenCalledOnce();
+  });
+
+  it('calls next() on the canonical chain', async () => {
     vi.mocked(verifyJwt).mockResolvedValueOnce({
       payload: {
-        act: { sub: GATEWAY, act: { sub: SPECIALIST, act: { sub: COPILOT } } },
+        act: CHAIN,
         acr: 'mfa',
       },
       protectedHeader: { alg: 'RS256' },
@@ -222,7 +202,7 @@ describe('authMiddleware', () => {
         sub: 'alice',
         client_id: 'agentgateway',
         roles: ['sre'],
-        act: { sub: GATEWAY, act: { sub: SPECIALIST, act: { sub: COPILOT } } },
+        act: CHAIN,
         acr: 'mfa',
       },
       protectedHeader: { alg: 'RS256' },
@@ -245,7 +225,7 @@ describe('authMiddleware', () => {
       payload: {
         sub: 'carol',
         roles: 'oncall sre',
-        act: { sub: GATEWAY, act: { sub: SPECIALIST, act: { sub: COPILOT } } },
+        act: CHAIN,
         acr: 'mfa',
       },
       protectedHeader: { alg: 'RS256' },
@@ -259,7 +239,7 @@ describe('authMiddleware', () => {
   it('401 insufficient_user_authentication when acr is not mfa', async () => {
     vi.mocked(verifyJwt).mockResolvedValueOnce({
       payload: {
-        act: { sub: GATEWAY, act: { sub: SPECIALIST, act: { sub: COPILOT } } },
+        act: CHAIN,
         acr: 'password',
       },
       protectedHeader: { alg: 'RS256' },
@@ -278,7 +258,7 @@ describe('authMiddleware', () => {
 
   it('401 insufficient_user_authentication when acr claim is absent', async () => {
     vi.mocked(verifyJwt).mockResolvedValueOnce({
-      payload: { act: { sub: GATEWAY, act: { sub: SPECIALIST, act: { sub: COPILOT } } } },
+      payload: { act: CHAIN },
       protectedHeader: { alg: 'RS256' },
       scopes: new Set(['ops:write']),
     });
@@ -327,7 +307,7 @@ describe('authMiddleware', () => {
       payload: {
         sub: 'alice',
         acr: 'html-form',
-        act: { sub: GATEWAY, act: { sub: SPECIALIST, act: { sub: COPILOT } } },
+        act: CHAIN,
       },
       protectedHeader: {},
       scopes: new Set(['ops:write']),

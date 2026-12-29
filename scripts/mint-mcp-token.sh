@@ -17,8 +17,8 @@
 # gateway's own exchange-shim may mint those, using the gateway's SPIFFE SVID.
 #
 # Talking to an MCP server directly is not possible by design either: mcp-ops
-# requires the exact act-chain [agentgateway, agent-specialist, agent-copilot], so
-# a token that skipped the gateway is rejected on chain length regardless of scope.
+# authorizes only agentgateway as the OUTERMOST actor (OAuth Actor Profile §8.2), so
+# a token that skipped the gateway is rejected with actor_unauthorized regardless of scope.
 #
 # It only PRINTS the token (to stdout) — the actual MCP call happens in
 # Inspector. Diagnostic notes go to stderr so `TOKEN=$(... inspect)` is clean.
@@ -137,7 +137,7 @@ if [[ "$TARGET" == "inspect" ]]; then
     "$SUBJECT_TOKEN" "mcp-gateway" "inspect:read")
 
   P=$(echo "$TOKEN" | decode_jwt_payload)
-  green "  OK  aud=$(echo "$P" | jq -r '.aud') scope=$(echo "$P" | jq -r '.scope') act.sub=$(echo "$P" | jq -r '.act.sub') may_act=$(echo "$P" | jq -r '.may_act.sub // "<none>"')"
+  green "  OK  aud=$(echo "$P" | jq -r '.aud') scope=$(echo "$P" | jq -r '.scope') act=$(echo "$P" | jq -r '"(\(.act.iss // "<no iss>"), \(.act.sub))"') may_act=$(echo "$P" | jq -r '.may_act.sub // "<none>"')"
 else
   note "Minting aud=mcp-gateway token for the WRITE tier (user -> specialist -> gateway); needs acr=mfa"
   SUB_ACR=$(echo "$SUBJECT_TOKEN" | decode_jwt_payload | jq -r '.acr // "<none>"')

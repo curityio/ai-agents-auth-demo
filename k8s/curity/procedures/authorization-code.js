@@ -29,7 +29,22 @@ function result(context) {
   // narrowed `may_act` on each onward hop (see token-exchange.js CLIENT_POLICY).
   // Like `acr`, this is set directly on the token data rather than declared as a
   // custom claim.
-  accessTokenData.may_act = { sub: 'spiffe://demo.curity.local/ns/agents/sa/agent-copilot' };
+  //
+  // `iss` names the namespace of the SPIFFE ID (SPIRE's JWT issuer, the same value
+  // the exchange procedure writes as act.iss). Without it the Actor Profile (§5.3)
+  // reads the canonical identifier as (THIS token's iss, sub) — Curity's namespace,
+  // not SPIRE's — which can never match the copilot's actor object.
+  //
+  // This token carries NO `act`: the web BFF is an OAuth client, not an actor, and
+  // the Actor Profile (§3.6) forbids inferring delegation from client identity.
+  accessTokenData.may_act = {
+    sub: 'spiffe://demo.curity.local/ns/agents/sa/agent-copilot',
+    iss: 'https://oidc-discovery.demo.curity.local'
+  };
+  // Actor Profile §3.4 / draft-mora-oauth-entity-profiles: classify the SUBJECT.
+  // Every subject of this flow is a human who just authenticated, so the issuer can
+  // assert it authoritatively. The exchange procedure carries it forward unchanged.
+  accessTokenData.sub_profile = 'user';
   var issuedAccessToken = context.accessTokenIssuer.issue(accessTokenData, issuedDelegation);
 
   var refreshTokenData = context.getDefaultRefreshTokenData();

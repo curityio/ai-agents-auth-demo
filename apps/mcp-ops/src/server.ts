@@ -58,7 +58,7 @@ async function main(): Promise<void> {
         audience: cfg.expectedAudience,
         required_scopes: cfg.requiredScopes,
         target_namespace: cfg.targetNamespace,
-        expected_actor_chain: cfg.expectedActorChain.map((re) => re.source),
+        allowed_actors: cfg.actorPolicy.allowedActors,
       }),
     );
   });

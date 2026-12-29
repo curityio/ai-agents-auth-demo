@@ -1,3 +1,5 @@
+import { demoWorkloadActor, SPIRE_ACTOR_NAMESPACE, type ActorPolicy } from '@ai-agents-demo/auth-curity';
+
 export interface Config {
   port: number;
   curityIssuer: string;
@@ -5,11 +7,12 @@ export interface Config {
   expectedAudience: string;
   requiredScopes: string[];
   /**
-   * Allowed `act` chains — each entry is one accepted chain OUTER → INNER.
-   *   Read path A: [mcp-inspect, agentgateway, agent-copilot]          (depth 3 — copilot reads directly)
-   *   Read path B: [mcp-inspect, agentgateway, agent-specialist, agent-copilot] (depth 4 — specialist remediating)
+   * OAuth Actor Profile §8.2: the actor policy. Only the OUTERMOST actor is a
+   * principal — `mcp-inspect`, the one workload that exchanges to inspect-api, on
+   * both read paths (copilot direct, or the specialist while remediating). The rest
+   * of the chain is prior-actor context: logged, never matched (§3.6.1).
    */
-  expectedActorChains: RegExp[][];
+  actorPolicy: ActorPolicy;
   /** Default namespace for list/logs. RBAC further enforces this. */
   targetNamespace: string;
 }
@@ -20,9 +23,6 @@ function required(name: string): string {
   return v;
 }
 
-const SPIFFE_ID = (ns: string, sa: string): RegExp =>
-  new RegExp(`^spiffe://demo\\.curity\\.local/ns/${ns}/sa/${sa}$`);
-
 export function loadConfig(): Config {
   return {
     port: Number(process.env.PORT ?? 8084),
@@ -30,21 +30,10 @@ export function loadConfig(): Config {
     curityJwksUri: required('CURITY_JWKS_URI'),
     expectedAudience: process.env.EXPECTED_AUDIENCE ?? 'inspect-api',
     requiredScopes: (process.env.REQUIRED_SCOPES ?? 'inspect:read').split(/\s+/).filter(Boolean),
-    expectedActorChains: [
-      // Read path A: [mcp-inspect, agentgateway, agent-copilot]
-      [
-        SPIFFE_ID('mcp', 'mcp-inspect'),
-        SPIFFE_ID('mcp', 'agentgateway'),
-        SPIFFE_ID('agents', 'agent-copilot'),
-      ],
-      // Read path B: [mcp-inspect, agentgateway, agent-specialist, agent-copilot]
-      [
-        SPIFFE_ID('mcp', 'mcp-inspect'),
-        SPIFFE_ID('mcp', 'agentgateway'),
-        SPIFFE_ID('agents', 'agent-specialist'),
-        SPIFFE_ID('agents', 'agent-copilot'),
-      ],
-    ],
+    actorPolicy: {
+      allowedActors: [demoWorkloadActor('mcp', 'mcp-inspect')],
+      trustedActorIssuers: [SPIRE_ACTOR_NAMESPACE],
+    },
     targetNamespace: process.env.TARGET_NAMESPACE ?? 'prod',
   };
 }

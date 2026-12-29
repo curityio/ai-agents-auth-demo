@@ -30,14 +30,18 @@ const SVID_COPILOT = TD + '/ns/agents/sa/agent-copilot';
 const SVID_SPECIALIST = TD + '/ns/agents/sa/agent-specialist';
 const SVID_GATEWAY = TD + '/ns/mcp/sa/agentgateway';
 const ACTOR_AUD = 'https://curity.localtest.me/oauth/v2/oauth-token';
+const SPIRE_ISS = 'https://oidc-discovery.demo.curity.local';
+const CURITY_ISS = 'https://curity.localtest.me/oauth/v2/oauth-anonymous';
 
 const b64url = (s) => Buffer.from(s).toString('base64url');
 /** Unsigned compact JWS — the jose4j stub never checks the signature. */
-function svid({ sub = SVID_COPILOT, kid = 'k1', aud = ACTOR_AUD, exp = nowSec() + 300 } = {}) {
-  return `${b64url(JSON.stringify({ alg: 'RS256', kid, typ: 'JWT' }))}.${b64url(
-    JSON.stringify({ sub, aud, exp }),
-  )}.sig`;
+function svid({ sub = SVID_COPILOT, iss = SPIRE_ISS, kid = 'k1', aud = ACTOR_AUD, exp = nowSec() + 300, extra = {} } = {}) {
+  const claims = { sub, aud, exp, ...extra };
+  if (iss !== undefined) claims.iss = iss;
+  return `${b64url(JSON.stringify({ alg: 'RS256', kid, typ: 'JWT' }))}.${b64url(JSON.stringify(claims))}.sig`;
 }
+/** A conforming actor object as the procedure emits it (§3.4). */
+const actor = (sub, sub_profile, act) => ({ sub, iss: SPIRE_ISS, ...(sub_profile ? { sub_profile } : {}), ...(act ? { act } : {}) });
 const nowSec = () => Math.floor(Date.now() / 1000);
 /** Objects built inside the vm context have a foreign prototype; compare them by value. */
 const plain = (x) => JSON.parse(JSON.stringify(x));
@@ -67,18 +71,21 @@ function loadProcedure({ jwksBody = JWKS_BODY, jwksStatus = 200 } = {}) {
   const calls = { exceptions: [], warn: [], fetches: [], now: null };
 
   class ProcedureError extends Error {
-    constructor(kind, code, description) {
+    constructor(kind, code, description, exact = false) {
       super(`${kind}:${code ?? ''}:${description}`);
       this.kind = kind;
       this.code = code;
       this.description = description;
+      // true for 11.5's exact-code overload: `code` reaches the wire verbatim as `error`.
+      this.exact = exact;
     }
   }
   const exceptionFactory = {
     badRequestException(...args) {
-      // (code, description) — 2-arg form; (description) — 1-arg form.
+      // (code, description, safeToReport) — 11.5 exact-code form; (code, description) —
+      // 2-arg form; (description) — 1-arg form.
       const [code, description] = args.length >= 2 ? args : [null, args[0]];
-      const e = new ProcedureError('badRequest', code, description);
+      const e = new ProcedureError('badRequest', code, description, args.length === 3);
       calls.exceptions.push(e);
       return e;
     },
@@ -121,6 +128,7 @@ function loadProcedure({ jwksBody = JWKS_BODY, jwksStatus = 200 } = {}) {
     const self = {
       setVerificationKeyResolver: (r) => ((cfg.resolver = r), self),
       setExpectedAudience: (a) => ((cfg.aud = a), self),
+      setExpectedIssuer: (i) => ((cfg.iss = i), self),
       setRequireSubject: () => self,
       setRequireExpirationTime: () => self,
       setAllowedClockSkewInSeconds: () => self,
@@ -136,9 +144,14 @@ function loadProcedure({ jwksBody = JWKS_BODY, jwksStatus = 200 } = {}) {
           }
           const p = decodePayload(jwt);
           if (p.aud !== cfg.aud) throw new Error('org.jose4j...InvalidJwtException: Audience (aud) claim ' + p.aud + ' rejected');
+          if (cfg.iss !== undefined && p.iss !== cfg.iss) throw new Error('org.jose4j...InvalidJwtException: Issuer (iss) claim ' + p.iss + ' rejected');
           if (!p.exp || p.exp < nowSec()) throw new Error('org.jose4j...InvalidJwtException: expired');
           if (!p.sub) throw new Error('org.jose4j...InvalidJwtException: No Subject (sub) claim');
-          return { getSubject: () => p.sub };
+          return {
+            getSubject: () => p.sub,
+            getIssuer: () => p.iss,
+            hasClaim: (name) => Object.prototype.hasOwnProperty.call(p, name),
+          };
         },
       }),
     };
@@ -201,7 +214,7 @@ function loadProcedure({ jwksBody = JWKS_BODY, jwksStatus = 200 } = {}) {
  */
 function makeContext(rt, {
   clientId = COPILOT_CLIENT,
-  subject = { sub: 'alice', scope: 'openid inspect:read llm:invoke ops:write', roles: ['sre'], acr: 'mfa' },
+  subject = { sub: 'alice', iss: CURITY_ISS, scope: 'openid inspect:read llm:invoke ops:write', roles: ['sre'], acr: 'mfa' },
   actor = svid(),
   audience = 'mcp-gateway',
   audiences = audience === undefined ? [] : [audience],
@@ -212,7 +225,7 @@ function makeContext(rt, {
   const fullContext = {
     getDefaultAccessTokenData: () => ({
       sub: subject.sub,
-      iss: 'https://curity.localtest.me/oauth/v2/oauth-anonymous',
+      iss: CURITY_ISS,
       exp: nowSec() + 600,
       iat: nowSec(),
       scope: recorded.init.scopes.join(' '),
@@ -276,8 +289,9 @@ test('copilot → mcp-gateway: issues inspect:read with act.sub=copilot and may_
   assert.equal(result.issued_token_type, 'urn:ietf:params:oauth:token-type:access_token');
   assert.deepEqual(recorded.init.audiences, ['mcp-gateway']);
   assert.deepEqual(recorded.init.scopes, ['inspect:read']);
-  assert.deepEqual(plain(recorded.issued.data.act), { sub: SVID_COPILOT });
-  assert.deepEqual(plain(recorded.issued.data.may_act), { sub: SVID_GATEWAY });
+  // Actor Profile §3.4: (iss, sub) is the canonical actor id; sub_profile classifies it.
+  assert.deepEqual(plain(recorded.issued.data.act), { sub: SVID_COPILOT, iss: SPIRE_ISS, sub_profile: 'ai_agent' });
+  assert.deepEqual(plain(recorded.issued.data.may_act), { sub: SVID_GATEWAY, iss: SPIRE_ISS });
   assert.equal(recorded.issued.data.acr, 'mfa');
   assert.deepEqual(plain(recorded.issued.data.roles), ['sre']);
   assert.equal(recorded.issued.delegation, delegation);
@@ -286,21 +300,22 @@ test('copilot → mcp-gateway: issues inspect:read with act.sub=copilot and may_
 
 test('specialist → mcp-gateway: nests the inbound act chain under the new actor', () => {
   const rt = loadProcedure();
-  const inboundAct = { sub: SVID_COPILOT };
+  const inboundAct = actor(SVID_COPILOT, 'ai_agent');
   const { recorded } = run(rt, {
     clientId: SPECIALIST_CLIENT,
     actor: svid({ sub: SVID_SPECIALIST }),
     subject: {
       sub: 'alice',
+      iss: CURITY_ISS,
       scope: 'inspect:read ops:write llm:invoke',
       roles: ['sre'],
       acr: 'mfa',
       act: inboundAct,
-      may_act: { sub: SVID_SPECIALIST },
+      may_act: { sub: SVID_SPECIALIST, iss: SPIRE_ISS },
     },
     scopes: ['ops:write'],
   });
-  assert.deepEqual(plain(recorded.issued.data.act), { sub: SVID_SPECIALIST, act: inboundAct });
+  assert.deepEqual(plain(recorded.issued.data.act), actor(SVID_SPECIALIST, 'ai_agent', inboundAct));
   assert.deepEqual(recorded.init.scopes, ['ops:write']);
 });
 
@@ -308,9 +323,13 @@ test('may_act on the subject token refuses a different (allow-listed) actor', ()
   const rt = loadProcedure();
   // A copilot-held aud=agent-specialist token replayed by the copilot itself (fact #25).
   const { error } = runExpectingThrow(rt, {
-    subject: { sub: 'alice', scope: 'inspect:read ops:write', roles: ['sre'], may_act: { sub: SVID_SPECIALIST } },
+    subject: { sub: 'alice', iss: CURITY_ISS, scope: 'inspect:read ops:write', roles: ['sre'], may_act: { sub: SVID_SPECIALIST, iss: SPIRE_ISS } },
   });
   assert.match(error.description, /may_act/);
+  // Actor Profile §3.6.2 / §9: a prohibited delegation relationship is actor_unauthorized,
+  // reported verbatim through 11.5's exact-code overload.
+  assert.equal(error.code, 'actor_unauthorized');
+  assert.equal(error.exact, true);
 });
 
 test('scope narrowing is requested ∩ subject ∩ policy(audience): ops:write for mcp-gateway is invalid_scope', () => {
@@ -490,4 +509,163 @@ test('a wrong role is refused even when the acr TIA already withheld ops:write f
     scopes: ['inspect:read', 'ops:write', 'llm:invoke'],
   });
   assert.equal(error.kind, 'forbidden');
+});
+
+// ─── OAuth Actor Profile for Delegation (docs/actor-profile.md) ──────────────
+
+const specialistOps = (subjectOverrides = {}, opts = {}) => ({
+  clientId: SPECIALIST_CLIENT,
+  actor: svid({ sub: SVID_SPECIALIST }),
+  subject: {
+    sub: 'alice',
+    iss: CURITY_ISS,
+    scope: 'inspect:read ops:write llm:invoke',
+    roles: ['sre'],
+    acr: 'mfa',
+    act: actor(SVID_COPILOT, 'ai_agent'),
+    may_act: { sub: SVID_SPECIALIST, iss: SPIRE_ISS },
+    ...subjectOverrides,
+  },
+  scopes: ['ops:write'],
+  ...opts,
+});
+
+test('§3.4: an inbound act object without iss (RFC 8693-only) is refused, not carried into a conforming output', () => {
+  const rt = loadProcedure();
+  const { error } = runExpectingThrow(rt, specialistOps({ act: { sub: SVID_COPILOT } }));
+  assert.equal(error.kind, 'badRequest');
+  assert.equal(error.code, null, 'input validation is plain invalid_request (§9)');
+  assert.match(error.description, /iss/);
+  assert.equal(rt.calls.fetches.length, 0, 'structural checks run before any crypto');
+});
+
+test('§3.4: an INNER act object without iss is refused too (structure applies to every hop)', () => {
+  const rt = loadProcedure();
+  const { error } = runExpectingThrow(rt, {
+    clientId: 'agentgateway',
+    actor: svid({ sub: SVID_GATEWAY }),
+    audience: 'mcp-ops',
+    scopes: ['ops:write'],
+    subject: {
+      sub: 'alice', iss: CURITY_ISS, scope: 'ops:write', roles: ['sre'], acr: 'mfa',
+      act: actor(SVID_SPECIALIST, 'ai_agent', { sub: SVID_COPILOT }),
+      may_act: { sub: SVID_GATEWAY, iss: SPIRE_ISS },
+    },
+  });
+  assert.match(error.description, /depth 2 has no valid iss/);
+});
+
+test('§3.6.1: the outermost actor must be in a namespace this AS trusts', () => {
+  const rt = loadProcedure();
+  const { error } = runExpectingThrow(rt, specialistOps({ act: { sub: SVID_COPILOT, iss: 'https://evil.example' } }));
+  assert.match(error.description, /not trusted to assert actors/);
+});
+
+test('§3.6.1: an inbound chain deeper than the limit (4) is refused', () => {
+  const rt = loadProcedure();
+  const deep = actor('a', null, actor('b', null, actor('c', null, actor('d', null, actor('e')))));
+  const { error } = runExpectingThrow(rt, specialistOps({ act: deep }));
+  assert.match(error.description, /exceeds the maximum depth of 4/);
+});
+
+test('§3.6.2: adding an actor that would exceed the depth limit is invalid_request, never a silent truncation', () => {
+  const rt = loadProcedure();
+  const four = actor(SVID_COPILOT, null, actor('b', null, actor('c', null, actor('d'))));
+  const { error } = runExpectingThrow(rt, specialistOps({ act: four }));
+  assert.equal(error.code, null);
+  assert.match(error.description, /would exceed the maximum act depth/);
+});
+
+test('§3.6.2 row 1: a new actor equal to the inbound outermost (iss, sub) keeps the chain unchanged — no duplicate hop', () => {
+  const rt = loadProcedure();
+  const inbound = actor(SVID_SPECIALIST, 'ai_agent', actor(SVID_COPILOT, 'ai_agent'));
+  const { recorded } = run(rt, specialistOps({ act: inbound }));
+  assert.deepEqual(plain(recorded.issued.data.act), inbound);
+});
+
+test('§3.6.2: inherited actor objects are preserved unchanged — extension members and unrecognized inner sub_profile values included', () => {
+  const rt = loadProcedure();
+  // The unrecognized value sits on an INNER hop: inner actors are syntax-checked only
+  // (§6.1); an outermost one outside the allowed set is refused (previous test).
+  const inbound = actor(SVID_COPILOT, 'ai_agent', {
+    sub: 'https://agents.example/legacy', iss: 'https://as.example', sub_profile: 'ai_agent com.example.copilot', x_ext: { note: 'kept' },
+  });
+  const { recorded } = run(rt, specialistOps({ act: inbound }));
+  assert.deepEqual(plain(recorded.issued.data.act.act), inbound);
+});
+
+test('§3.6.1: a JSON-string act claim (one of Curity\'s hydration shapes) is read and validated', () => {
+  const rt = loadProcedure();
+  const { error } = runExpectingThrow(rt, specialistOps({ act: JSON.stringify({ sub: SVID_COPILOT }) }));
+  assert.match(error.description, /iss/);
+});
+
+test('§6.1: a malformed inherited sub_profile is refused; a disallowed outermost one too', () => {
+  let rt = loadProcedure();
+  let r = runExpectingThrow(rt, specialistOps({ act: { sub: SVID_COPILOT, iss: SPIRE_ISS, sub_profile: 'ai_agent  double-space' } }));
+  assert.match(r.error.description, /malformed sub_profile/);
+  rt = loadProcedure();
+  r = runExpectingThrow(rt, specialistOps({ act: { sub: SVID_COPILOT, iss: SPIRE_ISS, sub_profile: 'robot' } }));
+  assert.match(r.error.description, /not accepted/);
+});
+
+test('§5.2 rule 1: an actor_token that carries act is refused before any crypto', () => {
+  const rt = loadProcedure();
+  const { error } = runExpectingThrow(rt, { actor: svid({ extra: { act: { sub: 'x', iss: 'y' } } }) });
+  assert.match(error.description, /must not carry an act claim/);
+  assert.equal(rt.calls.fetches.length, 0);
+});
+
+test('§5.2.2: an SVID from an untrusted issuer is refused (issuer trust check)', () => {
+  const rt = loadProcedure();
+  const { error } = runExpectingThrow(rt, { actor: svid({ iss: 'https://other-spire.example' }) });
+  assert.equal(error.kind, 'badRequest');
+  assert.match(error.description, /actor_token/);
+});
+
+test('§5.3: may_act without iss is read as (subject_token.iss, sub) — Curity\'s namespace — so it cannot authorize a SPIRE actor', () => {
+  const rt = loadProcedure();
+  const { error } = runExpectingThrow(rt, specialistOps({ may_act: { sub: SVID_SPECIALIST } }));
+  assert.equal(error.code, 'actor_unauthorized');
+});
+
+test('§5.3: may_act with a malformed iss is unusable and does not fall back to the subject issuer', () => {
+  const rt = loadProcedure();
+  const { error } = runExpectingThrow(rt, specialistOps({ may_act: { sub: SVID_SPECIALIST, iss: 'not a uri: with spaces' } }));
+  assert.equal(error.code, 'actor_unauthorized');
+  assert.match(error.description, /malformed/);
+});
+
+test('§5.3: may_act is never propagated — a terminal audience issues none even when the subject carried one', () => {
+  const rt = loadProcedure();
+  const { recorded } = run(rt, {
+    clientId: 'mcp-ops',
+    actor: svid({ sub: TD + '/ns/mcp/sa/mcp-ops' }),
+    audience: 'ops-api',
+    scopes: ['ops:write'],
+    subject: {
+      sub: 'alice', iss: CURITY_ISS, scope: 'ops:write', roles: ['sre'], acr: 'mfa',
+      act: actor(SVID_GATEWAY, 'service', actor(SVID_SPECIALIST, 'ai_agent', actor(SVID_COPILOT, 'ai_agent'))),
+      may_act: { sub: TD + '/ns/mcp/sa/mcp-ops', iss: SPIRE_ISS },
+    },
+  });
+  assert.equal(recorded.issued.data.may_act, undefined);
+  assert.equal(recorded.issued.data.act.sub_profile, 'service');
+  assert.equal(plain(recorded.issued.data.act).act.sub, SVID_GATEWAY, 'depth-4 chain issued at the limit');
+});
+
+test('§3.4/§6.1: the top-level sub_profile classifies the subject and is carried forward unchanged', () => {
+  const rt = loadProcedure();
+  const { recorded } = run(rt, specialistOps({ sub_profile: 'user' }));
+  assert.equal(recorded.issued.data.sub_profile, 'user');
+  const rt2 = loadProcedure();
+  const { error } = runExpectingThrow(rt2, specialistOps({ sub_profile: 'ai_agent"bad' }));
+  assert.match(error.description, /sub_profile/);
+});
+
+test('§9 precedence: a nonconforming inbound chain outranks an out-of-policy scope (invalid_request, not invalid_scope)', () => {
+  const rt = loadProcedure();
+  const { error } = runExpectingThrow(rt, specialistOps({ act: { sub: SVID_COPILOT } }, { scopes: ['nope'] }));
+  assert.equal(error.code, null);
+  assert.match(error.description, /iss/);
 });

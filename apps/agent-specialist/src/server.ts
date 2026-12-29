@@ -4,7 +4,6 @@ import {
   InMemoryTaskStore,
 } from '@a2a-js/sdk/server';
 import { agentCardHandler, jsonRpcHandler } from '@a2a-js/sdk/server/express';
-import { verifyJwt, CurityAuthError, decorateSpanWithIdentity } from '@ai-agents-demo/auth-curity';
 import { createBearerUserBuilder } from '@ai-agents-demo/a2a-helpers';
 import { loadConfig } from './config.js';
 import { buildAgentCard } from './agent-card.js';
@@ -13,6 +12,7 @@ import { buildLastTokenHandlers } from './last-token-route.js';
 import { getCimdIdentity } from './cimd-identity.js';
 import { spiffeIdHandler } from './spiffe-route.js';
 import { buildToolsHandler } from './tools-route.js';
+import { verifyA2aBearer } from './inbound-auth.js';
 
 async function main(): Promise<void> {
   const cfg = loadConfig();
@@ -47,25 +47,13 @@ async function main(): Promise<void> {
   const executor = buildExecutor(cfg);
   const requestHandler = new DefaultRequestHandler(agentCard, taskStore, executor);
 
-  // The userBuilder verifies signature, iss, aud at the Express boundary —
+  // The userBuilder verifies signature, iss, aud and the delegation at the Express boundary —
   // before any request reaches the agent executor. Failing here surfaces as
   // a JSON-RPC error, which @a2a-js handles cleanly.
   const userBuilder = createBearerUserBuilder({
-    verify: async (bearer) => {
-      try {
-        const v = await verifyJwt(bearer, {
-          issuer: cfg.curityIssuer,
-          audience: cfg.expectedAudience,
-          jwksUri: cfg.curityJwksUri,
-        });
-        decorateSpanWithIdentity(v);
-        return { sub: String(v.payload.sub ?? 'unknown') };
-      } catch (e) {
-        // Surface the OAuth error code to the JSON-RPC layer.
-        if (e instanceof CurityAuthError) throw new Error(`${e.code}: ${e.message}`);
-        throw e;
-      }
-    },
+    // Signature/iss/aud, then the Actor Profile's delegated-request checks
+    // (outermost actor must be agent-copilot) — see inbound-auth.ts.
+    verify: (bearer) => verifyA2aBearer(cfg, bearer),
   });
 
   app.use('/.well-known/agent-card.json', agentCardHandler({ agentCardProvider: requestHandler }));

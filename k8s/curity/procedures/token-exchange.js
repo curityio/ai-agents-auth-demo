@@ -49,6 +49,35 @@ var JWKS_REFETCH_MIN_INTERVAL_MS = 30000;
 var SPIRE_TRUST_DOMAIN = 'spiffe://demo.curity.local';
 var EXPECTED_ACTOR_AUD = 'https://curity.localtest.me/oauth/v2/oauth-token';
 
+// OAuth Actor Profile for Delegation (draft-ietf-oauth-actor-profile, docs/actor-profile.md).
+//
+// The `iss` SPIRE stamps on every JWT-SVID — the chart default
+// `https://oidc-discovery.<trust domain>`, pinned explicitly as
+// `global.spire.jwtIssuer` in k8s/spire/values.yaml so the two cannot drift.
+// It does double duty:
+//   - the issuer trust check on the actor_token (§5.2.2: local policy trusts this
+//     issuer for workload identities), enforced by jose4j's expected-issuer check;
+//   - the identifier namespace of every workload actor: §5.2 rule 2 sets act.iss to
+//     a workload credential's `iss`, so (act.iss, act.sub) is
+//     (SPIRE_JWT_ISSUER, <SPIFFE ID>) on every hop this procedure creates.
+var SPIRE_JWT_ISSUER = 'https://oidc-discovery.demo.curity.local';
+
+// §3.6.1: namespaces this AS trusts a subject token's issuer (this AS) to assert
+// actors in. Checked on the inbound OUTERMOST actor; inner actors are prior-actor
+// context, endorsed only by the carrier token's signature.
+var TRUSTED_ACTOR_ISSUERS = [SPIRE_JWT_ISSUER];
+
+// §3.6.1: local maximum on the number of visible act objects. The deepest chain the
+// demo mints is 4 (inspect-api via the specialist: mcp-inspect ▸ agentgateway ▸
+// agent-specialist ▸ agent-copilot) — also the depth the draft says multi-hop
+// deployments SHOULD support. Resource servers enforce the same limit
+// (packages/auth-curity actor-profile.ts DEFAULT_MAX_ACT_DEPTH).
+var MAX_ACT_DEPTH = 4;
+
+// §3.4 / §6.1: entity profile values this deployment accepts on the top-level
+// `sub` and on the outermost actor. Inner actors are only syntax-checked.
+var ALLOWED_SUB_PROFILES = ['user', 'service', 'ai_agent'];
+
 // Workload SPIFFE IDs, named ONCE. Each client's `allowedActor` (who may present
 // the actor_token) and each audience's `mayAct` (who may present the ISSUED token
 // next) are both spelled with these, so the two gates cannot drift apart. The
@@ -60,6 +89,17 @@ var SPIFFE_SPECIALIST = SPIRE_TRUST_DOMAIN + '/ns/agents/sa/agent-specialist';
 var SPIFFE_GATEWAY = SPIRE_TRUST_DOMAIN + '/ns/mcp/sa/agentgateway';
 var SPIFFE_MCP_OPS = SPIRE_TRUST_DOMAIN + '/ns/mcp/sa/mcp-ops';
 var SPIFFE_MCP_INSPECT = SPIRE_TRUST_DOMAIN + '/ns/mcp/sa/mcp-inspect';
+
+// §3.4 `act.sub_profile`: how this AS classifies each workload when it creates that
+// workload's actor object. Issuer-asserted from this table, never taken from the
+// SVID. The two LLM agents are `ai_agent`; the gateway and the MCP servers are
+// plain `service`s.
+var ACTOR_SUB_PROFILE = {};
+ACTOR_SUB_PROFILE[SPIFFE_COPILOT] = 'ai_agent';
+ACTOR_SUB_PROFILE[SPIFFE_SPECIALIST] = 'ai_agent';
+ACTOR_SUB_PROFILE[SPIFFE_GATEWAY] = 'service';
+ACTOR_SUB_PROFILE[SPIFFE_MCP_OPS] = 'service';
+ACTOR_SUB_PROFILE[SPIFFE_MCP_INSPECT] = 'service';
 
 // Per-client policy: scopes are keyed BY AUDIENCE so a client cannot request
 // a privileged scope for an audience that doesn't accept it. Without this,
@@ -145,9 +185,11 @@ var CLIENT_POLICY = {
  *     that prefix, so it is kept deliberately for invalid_scope/invalid_client.
  *   - badRequestException(desc) (1-arg) is the clean error=invalid_request.
  *   - forbiddenException(desc) is the only way on 11.4.x to emit a REAL
- *     error=access_denied (HTTP 403). 11.5.0 adds an exact-code overload
- *     (badRequestException(code, desc, true)) that could carry RFC 8693's
- *     invalid_target verbatim — adopt it once the image moves.
+ *     error=access_denied (HTTP 403).
+ *   - badRequestException(code, desc, true) — the exact-code overload added in
+ *     11.5 (the image is pinned to 11.5.1) — reports `code` verbatim as `error`
+ *     and `desc` as `error_description`. The Actor Profile's `actor_unauthorized`
+ *     uses it; invalid_scope keeps the legacy prefix form clients key on.
  */
 function invalidRequest(description) {
   throw exceptionFactory.badRequestException(description);
@@ -161,24 +203,152 @@ function accessDenied(description) {
   throw exceptionFactory.forbiddenException(description);
 }
 
+// Actor Profile §9: actor policy prohibits the request, or the required delegation
+// relationship cannot be confirmed. RFC 8693 §2.2.2 permits the extension code; a
+// token-endpoint error is a 400.
+function actorUnauthorized(description) {
+  throw exceptionFactory.badRequestException('actor_unauthorized', description, true);
+}
+
 /*
- * Read the `sub` out of an RFC 8693 §4.4 `may_act` claim.
+ * Reading object claims off the subject token.
  *
- * The claim identifies the parties permitted to act for the subject. We emit it
- * as `{ "sub": "<spiffe id>" }`; on the way back IN, `getPresentedSubjectToken()`
- * hands object claims to the script as a java.util.Map (Curity builds the token
- * data with Attributes.asMap(), a LinkedHashMap per nested object — verified in
- * the 11.4 source), so `.get('sub')` is the one shape to read. `act` is forwarded
- * opaquely and never needs reading into.
- *
- * Returns null for an absent claim, which callers treat as "no constraint".
+ * `getPresentedSubjectToken()` hands object claims to the script as a
+ * java.util.Map (Curity builds the token data with Attributes.asMap(), a
+ * LinkedHashMap per nested object — verified in the 11.4 source); depending on
+ * how the token was hydrated a claim can also arrive as a JSON string or a plain
+ * JS object. These helpers READ any of the three. The original value is what gets
+ * forwarded when a chain is preserved, so an inherited actor object reaches the
+ * issued token unchanged (§3.6.2) — we never rebuild it from what we read.
  */
-function mayActSub(raw) {
-  if (raw === null || typeof raw === 'undefined' || typeof raw.get !== 'function') {
-    return null;
+var MALFORMED = { malformed: true };
+
+function asClaimObject(raw) {
+  if (raw === null || typeof raw === 'undefined') return null;
+  if (typeof raw === 'string') {
+    try {
+      var parsed = JSON.parse(raw);
+      return parsed !== null && typeof parsed === 'object' ? parsed : MALFORMED;
+    } catch (e) {
+      return MALFORMED;
+    }
   }
-  var sub = raw.get('sub');
-  return sub === null || typeof sub === 'undefined' ? null : String(sub);
+  if (typeof raw === 'object' || typeof raw.get === 'function') return raw;
+  return MALFORMED;
+}
+
+function claimGet(node, key) {
+  if (node === null || typeof node === 'undefined') return null;
+  var v;
+  if (typeof node.get === 'function') {
+    v = node.get(key);
+  } else if (Object.prototype.hasOwnProperty.call(node, key)) {
+    v = node[key];
+  }
+  return v === null || typeof v === 'undefined' ? null : v;
+}
+
+// RFC 7519 StringOrURI: any non-empty string, but one containing ':' must be a URI.
+function isStringOrUri(v) {
+  if (v === null || typeof v === 'undefined') return false;
+  var s = String(v);
+  if (s.length === 0) return false;
+  return s.indexOf(':') === -1 || /^[A-Za-z][A-Za-z0-9+.\-]*:[^\s]+$/.test(s);
+}
+
+// Entity-profile syntax (draft-mora-oauth-entity-profiles): space-delimited values,
+// each a run of printable ASCII without space, '"' or '\'.
+function subProfileValues(v) {
+  var s = String(v);
+  if (!/^[\x21\x23-\x5B\x5D-\x7E]+( [\x21\x23-\x5B\x5D-\x7E]+)*$/.test(s)) return null;
+  return s.split(' ');
+}
+
+function subProfileAllowed(values) {
+  for (var i = 0; i < values.length; i++) {
+    if (ALLOWED_SUB_PROFILES.indexOf(values[i]) === -1) return false;
+  }
+  return true;
+}
+
+/*
+ * §3.6.1 Validate the Inbound Chain — on the subject token's `act`, BEFORE any of
+ * it is carried into the output. Any failure is an input-validation failure, which
+ * on token exchange is `invalid_request` (§9). Returns
+ *   { depth: 0 }                                     — no inbound chain
+ *   { depth: n, outerIss, outerSub, raw }            — a conforming chain of n hops
+ * Checks: every visible object is an object with a StringOrURI `sub` AND `iss`
+ * (an object without `iss` conforms to RFC 8693 but not to the profile, and must
+ * not be carried into a conforming output, §3.4), a well-formed `sub_profile`
+ * where present, depth ≤ MAX_ACT_DEPTH, and — for the OUTERMOST actor only — that
+ * its namespace is one this AS trusts and its classification is allowed. Inner
+ * actors are prior-actor context: structural rules only, never access control.
+ */
+function validateInboundChain(rawAct) {
+  var top = asClaimObject(rawAct);
+  if (top === null) return { depth: 0 };
+  var node = top;
+  var depth = 0;
+  var outerIss = null;
+  var outerSub = null;
+  while (node !== null) {
+    if (node === MALFORMED || typeof node !== 'object') {
+      invalidRequest('subject_token act claim is not a JSON object at depth ' + (depth + 1));
+    }
+    depth++;
+    if (depth > MAX_ACT_DEPTH) {
+      invalidRequest('subject_token act chain exceeds the maximum depth of ' + MAX_ACT_DEPTH);
+    }
+    var sub = claimGet(node, 'sub');
+    var iss = claimGet(node, 'iss');
+    if (!isStringOrUri(sub)) {
+      invalidRequest('subject_token act object at depth ' + depth + ' has no valid sub');
+    }
+    if (!isStringOrUri(iss)) {
+      invalidRequest(
+        'subject_token act object at depth ' + depth + ' has no valid iss (not actor-profile conformant)'
+      );
+    }
+    var profile = claimGet(node, 'sub_profile');
+    if (profile !== null) {
+      var values = subProfileValues(profile);
+      if (values === null) {
+        invalidRequest('subject_token act object at depth ' + depth + ' has a malformed sub_profile');
+      }
+      if (depth === 1 && !subProfileAllowed(values)) {
+        invalidRequest('outermost actor sub_profile ' + profile + ' is not accepted');
+      }
+    }
+    if (depth === 1) {
+      outerIss = String(iss);
+      outerSub = String(sub);
+      if (TRUSTED_ACTOR_ISSUERS.indexOf(outerIss) === -1) {
+        invalidRequest('subject_token issuer is not trusted to assert actors in namespace ' + outerIss);
+      }
+    }
+    node = asClaimObject(claimGet(node, 'act'));
+  }
+  return { depth: depth, outerIss: outerIss, outerSub: outerSub, raw: rawAct };
+}
+
+/*
+ * §5.3 canonical identifier of an RFC 8693 §4.4 `may_act` claim:
+ * (may_act.iss, may_act.sub) when `iss` is present, else (subject_token.iss,
+ * may_act.sub). An `iss` that is not a valid StringOrURI makes the claim unusable —
+ * with no fallback to the subject token's issuer. Returns null for an absent claim.
+ */
+function mayActCanonical(raw, subjectIss) {
+  var obj = asClaimObject(raw);
+  if (obj === null) return null;
+  if (obj === MALFORMED) return { usable: false };
+  var sub = claimGet(obj, 'sub');
+  var iss = claimGet(obj, 'iss');
+  if (!isStringOrUri(sub)) return { usable: false };
+  if (iss !== null) {
+    if (!isStringOrUri(iss)) return { usable: false };
+    return { usable: true, iss: String(iss), sub: String(sub) };
+  }
+  return { usable: true, iss: subjectIss, sub: String(sub) };
 }
 
 function setToArray(s) {
@@ -284,8 +454,38 @@ function getResolver(fullContext, neededKid) {
   return resolver;
 }
 
+// Read a compact JWT's payload WITHOUT verifying. Used only for structural checks
+// that can REJECT (never accept) a token before the crypto runs, so an invalid
+// actor_token is reported as invalid_request ahead of scope errors (§9 precedence).
+function jwtPayloadUnverified(rawJwt) {
+  var parts = String(rawJwt).split('.');
+  if (parts.length !== 3) return null;
+  try {
+    var Base64 = Java.type('java.util.Base64');
+    var JavaString = Java.type('java.lang.String');
+    var payload = JSON.parse(new JavaString(Base64.getUrlDecoder().decode(parts[1]), 'UTF-8'));
+    return payload !== null && typeof payload === 'object' ? payload : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// §5.2 rule 1: a direct actor credential names the acting party in its own
+// top-level `sub`; one that carries `act` is itself delegated and is refused.
+function precheckActorToken(rawJwt) {
+  var payload = jwtPayloadUnverified(rawJwt);
+  if (payload === null) {
+    invalidRequest('actor_token is not a valid SPIFFE JWT-SVID for this token endpoint');
+  }
+  if (Object.prototype.hasOwnProperty.call(payload, 'act')) {
+    invalidRequest('actor_token must not carry an act claim');
+  }
+}
+
 // Verify a SPIFFE JWT-SVID using jose4j; returns a plain JS object with
-// { sub } on success or throws (invalidRequest) on any validation failure.
+// { sub, iss } on success or throws (invalidRequest) on any validation failure.
+// The expected-issuer check is the §5.2.2 issuer trust check, and the verified
+// `iss` becomes act.iss (§5.2 rule 2).
 function verifySpiffeSvid(fullContext, rawJwt) {
   var resolver = getResolver(fullContext, jwtHeaderKid(rawJwt));
   var claims;
@@ -293,6 +493,7 @@ function verifySpiffeSvid(fullContext, rawJwt) {
     claims = new Packages.org.jose4j.jwt.consumer.JwtConsumerBuilder()
       .setVerificationKeyResolver(resolver)
       .setExpectedAudience(EXPECTED_ACTOR_AUD)
+      .setExpectedIssuer(SPIRE_JWT_ISSUER)
       .setRequireSubject()
       .setRequireExpirationTime()
       .setAllowedClockSkewInSeconds(30)
@@ -304,15 +505,30 @@ function verifySpiffeSvid(fullContext, rawJwt) {
     logger.warn('actor_token rejected: ' + e);
     invalidRequest('actor_token is not a valid SPIFFE JWT-SVID for this token endpoint');
   }
+  // Re-check §5.2 rule 1 on the VERIFIED claims (the precheck read an unverified copy).
+  if (claims.hasClaim('act')) {
+    invalidRequest('actor_token must not carry an act claim');
+  }
   // Which workloads may act is decided by the caller against CLIENT_POLICY
   // (exact SPIFFE ID); this function only establishes WHO signed the SVID.
-  return { sub: String(claims.getSubject()) };
+  return { sub: String(claims.getSubject()), iss: String(claims.getIssuer()) };
+}
+
+// §3.4 actor object for an actor this AS establishes: `sub` and its namespace
+// `iss` (REQUIRED), plus the issuer-asserted `sub_profile` (OPTIONAL).
+function newActorObject(actor) {
+  var obj = { sub: actor.sub, iss: actor.iss };
+  if (ACTOR_SUB_PROFILE[actor.sub]) {
+    obj.sub_profile = ACTOR_SUB_PROFILE[actor.sub];
+  }
+  return obj;
 }
 
 /*
  * Order of checks, cheapest and most caller-attributable first:
- *   1. inputs present            (subject_token, actor_token, audience)
- *   2. client policy             (CLIENT_POLICY, requested audience)
+ *   1. inputs present + shape    (subject_token; its inbound act chain per the Actor
+ *                                 Profile §3.6.1; actor_token present, no `act`)
+ *   2. client policy             (CLIENT_POLICY, requested audience, depth headroom)
  *   3. scope narrowing + role    (requested ∩ subject ∩ policy; ops:write role gate)
  *   4. getInitializedContext     (Curity's own checks + Token Issuance Authorizers)
  *   5. actor_token verification  (jose4j against SPIRE's JWKS — needs the web
@@ -322,6 +538,13 @@ function verifySpiffeSvid(fullContext, rawJwt) {
  * Steps 1–3 need no network or crypto, so a malformed or over-reaching request
  * costs nothing. Step 5 after 4 is a deliberate trade: a bad SVID is only found
  * after the TIAs ran, which is harmless (nothing is issued, nothing persisted).
+ *
+ * Error precedence (Actor Profile §9): input-validation failures (invalid_request)
+ * outrank invalid_scope / actor_unauthorized. Step 1's structural checks run first
+ * for that reason. The one residual gap: an actor_token that is well-formed but
+ * fails SIGNATURE verification is only detected in step 5, so combined with an
+ * out-of-policy scope it reports invalid_scope — verifying first would need the
+ * initialized context, which needs the narrowed scope.
  */
 function result(context) {
   // 1. Inputs. The subject token is Curity-issued and already introspected; the
@@ -331,10 +554,21 @@ function result(context) {
     invalidRequest('subject_token is required');
   }
   var presentedDelegation = context.getPresentedSubjectTokenDelegation();
+  //    Actor Profile §3.6.1: validate the inbound chain before anything is carried
+  //    forward, and (§6.1) the top-level sub_profile we will carry into the output.
+  var inbound = validateInboundChain(subjectToken.get('act'));
+  var subjectProfile = subjectToken.get('sub_profile');
+  if (subjectProfile !== null && typeof subjectProfile !== 'undefined') {
+    var subjectProfileValues = subProfileValues(subjectProfile);
+    if (subjectProfileValues === null || !subProfileAllowed(subjectProfileValues)) {
+      invalidRequest('subject_token sub_profile ' + subjectProfile + ' is malformed or not accepted');
+    }
+  }
   var actorRaw = context.getRequest().getFormParameter('actor_token');
   if (!actorRaw) {
     invalidRequest('actor_token is required');
   }
+  precheckActorToken(actorRaw);
 
   // 2. Per-client policy, keyed by client_id (the CIMD URL for the agents).
   var clientId = context.getClient().getId();
@@ -356,6 +590,15 @@ function result(context) {
     invalidRequest('audience ' + requestedAudience + ' not allowed for client ' + clientId);
   }
   var allowedScopesForAudience = audPolicy.scopes;
+
+  //    §3.6.2: adding the new outermost actor must not exceed the depth limit —
+  //    reject, never truncate. The actor is known ahead of verification: anything
+  //    but `policy.allowedActor` is refused in step 6. When it equals the inbound
+  //    outermost actor (first row of the output-chain table) no hop is added.
+  var addsHop = !(inbound.depth > 0 && inbound.outerIss === SPIRE_JWT_ISSUER && inbound.outerSub === policy.allowedActor);
+  if (inbound.depth + (addsHop ? 1 : 0) > MAX_ACT_DEPTH) {
+    invalidRequest('adding actor ' + policy.allowedActor + ' would exceed the maximum act depth of ' + MAX_ACT_DEPTH);
+  }
 
   // 3. Scope narrowing: requested ∩ subject ∩ policy(audience). Keying scopes
   //    by audience prevents the cross-product leak where a client could pull
@@ -434,19 +677,32 @@ function result(context) {
   //        and the authority is verifiable by anyone holding the token without
   //        reading Curity's configuration.
   //
+  //        Actor Profile §5.3: `may_act` only AUTHORIZES — the actor's identity came
+  //        from the verified actor_token above and is never overridden. The match is
+  //        on the canonical (iss, sub) pair, iss defaulting to the subject token's
+  //        issuer, so `may_act` is stamped with the SPIRE namespace (below, and in
+  //        authorization-code.js). Local policy: a present `may_act` IS the required
+  //        delegation basis, so an unusable or non-matching one is a prohibited
+  //        relationship → actor_unauthorized (§3.6.2), not a fallback to policy.
+  //
   //        Enforce-if-present: terminal tokens (…→llm-gateway, →inspect-api, →ops-api)
-  //        carry no `may_act` because nothing exchanges them onward. Absent means
-  //        unconstrained, which keeps a token minted before this claim existed
-  //        working through its short lifetime rather than breaking mid-chain.
-  var expectedActor = mayActSub(subjectToken.get('may_act'));
-  if (expectedActor !== null && expectedActor !== actor.sub) {
-    invalidRequest(
-      'actor ' +
-        actor.sub +
-        ' is not authorized by the subject token may_act (' +
-        expectedActor +
-        ')'
-    );
+  //        carry no `may_act` because nothing exchanges them onward. Absent means the
+  //        delegation basis is the policy rule above (CLIENT_POLICY: this client, this
+  //        actor, this audience).
+  var expectedActor = mayActCanonical(subjectToken.get('may_act'), String(subjectToken.get('iss')));
+  if (expectedActor !== null) {
+    if (!expectedActor.usable) {
+      actorUnauthorized('subject token may_act is malformed; delegation to ' + actor.sub + ' cannot be confirmed');
+    }
+    if (expectedActor.iss !== actor.iss || expectedActor.sub !== actor.sub) {
+      actorUnauthorized(
+        'actor ' +
+          actor.sub +
+          ' is not authorized by the subject token may_act (' +
+          expectedActor.sub +
+          ')'
+      );
+    }
   }
 
   // 7. Build the JWT claims map and inject `act` so the issued access
@@ -458,33 +714,46 @@ function result(context) {
   //    actor_token went through `getPresentedActorToken()` (server-issued
   //    tokens) — bypassed here because SPIFFE JWT-SVIDs are SPIRE-issued.
   //
-  //    Nested act per RFC 8693 §4.1: when the subject token
-  //    presented to *this* exchange already carries an `act` claim (i.e.
-  //    the caller is an agent forwarding a token that was itself the
-  //    product of an earlier exchange — agent-specialist's case), wrap
-  //    that prior chain under the new actor instead of overwriting it.
-  //    Innermost = oldest actor; outermost = most recent. The procedure
-  //    stays direction-agnostic: copilot's depth-1 case has no inbound
-  //    act, specialist's depth-2 case nests automatically.
-  //
-  //    `subjectToken.get('act')` shape across Curity versions varies:
-  //    it can be a Map (Java), a JSON string, or null. We treat anything
-  //    non-null/non-undefined as an opaque chain and pass it through.
+  //    Actor Profile §3.6.2 "Determine the Output Chain" — this request always
+  //    establishes a new actor (the verified actor_token), so one of its first two
+  //    rows applies:
+  //      - the actor's (iss, sub) EXACTLY equals the inbound outermost actor's
+  //        → the inbound chain, unchanged (no duplicate hop);
+  //      - otherwise → a new outermost actor object (sub, iss, sub_profile) with
+  //        the validated inbound chain nested beneath it (RFC 8693 §4.1:
+  //        innermost = oldest actor, outermost = most recent).
+  //    The inherited chain is the ORIGINAL claim value, forwarded as-is, so every
+  //    inherited actor object and member — including extension members we do not
+  //    understand — reaches the issued token unchanged. It was validated in step 1.
+  //    The delegation check the table requires was steps 6a/6b.
   var tokenData = fullContext.getDefaultAccessTokenData();
-  var inboundAct = subjectToken.get('act');
-  if (inboundAct !== null && typeof inboundAct !== 'undefined') {
-    tokenData.act = { sub: actor.sub, act: inboundAct };
+  if (inbound.depth > 0 && inbound.outerIss === actor.iss && inbound.outerSub === actor.sub) {
+    tokenData.act = inbound.raw;
   } else {
-    tokenData.act = { sub: actor.sub };
+    var outer = newActorObject(actor);
+    if (inbound.depth > 0) {
+      outer.act = inbound.raw;
+    }
+    tokenData.act = outer;
   }
 
   // `may_act` counterpart to `act`: `act` records who DID act (audit, after the
   // fact), `may_act` grants who MAY act next (authorization, ahead of time).
   // Narrowed per hop exactly like scope — each issued token names only the single
   // workload that legitimately presents it next, taken from the per-audience
-  // policy. Terminal audiences set none, so the claim is simply absent there.
+  // policy. It is stamped fresh, never copied from the subject token (Actor
+  // Profile §5.3: may_act MUST NOT be propagated), and carries `iss` so its
+  // canonical identifier is the same (SPIRE namespace, SPIFFE ID) pair the next
+  // hop's act object will have. Terminal audiences set none, so the claim is
+  // absent there (the default token data never carries the subject's may_act).
   if (audPolicy.mayAct) {
-    tokenData.may_act = { sub: audPolicy.mayAct };
+    tokenData.may_act = { sub: audPolicy.mayAct, iss: SPIRE_JWT_ISSUER };
+  }
+
+  // Top-level `sub_profile` classifies the SUBJECT only (Actor Profile §3.4). Carry
+  // the validated inbound value forward unchanged, unrecognized values included (§6.1).
+  if (subjectProfile !== null && typeof subjectProfile !== 'undefined') {
+    tokenData.sub_profile = subjectProfile;
   }
 
   // Propagate the standard OIDC `acr` (auth-context class) from the subject token

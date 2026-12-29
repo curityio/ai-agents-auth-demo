@@ -14,8 +14,6 @@ describe('loadConfig (mcp-inspect)', () => {
   beforeEach(() => {
     process.env = { ...saved };
     Object.assign(process.env, REQUIRED);
-    // Ensure the default (not an override) is exercised.
-    delete process.env.ACTOR_PATTERN;
   });
   afterEach(() => {
     process.env = { ...saved };
@@ -28,14 +26,13 @@ describe('loadConfig (mcp-inspect)', () => {
     expect(cfg.requiredScopes).toEqual(['inspect:read']);
   });
 
-  it('accepts the agentgateway as the immediate actor (all traffic is gateway-fronted)', () => {
+  it('authorizes only the agentgateway as the outermost actor (Actor Profile §8.2)', () => {
     const cfg = loadConfig();
-    expect(cfg.actorPattern.test('spiffe://demo.curity.local/ns/mcp/sa/agentgateway')).toBe(true);
-  });
-
-  it('rejects a bare agent actor — agents no longer call mcp-inspect directly', () => {
-    const cfg = loadConfig();
-    expect(cfg.actorPattern.test('spiffe://demo.curity.local/ns/agents/sa/agent-copilot')).toBe(false);
-    expect(cfg.actorPattern.test('spiffe://demo.curity.local/ns/agents/sa/agent-specialist')).toBe(false);
+    expect(cfg.actorPolicy).toEqual({
+      allowedActors: [
+        { iss: 'https://oidc-discovery.demo.curity.local', sub: 'spiffe://demo.curity.local/ns/mcp/sa/agentgateway' },
+      ],
+      trustedActorIssuers: ['https://oidc-discovery.demo.curity.local'],
+    });
   });
 });

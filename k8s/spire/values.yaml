@@ -16,6 +16,14 @@ global:
     # by this SPIRE server's bundle endpoint.
     trustDomain: demo.curity.local
 
+    # The `iss` of every JWT-SVID. This is the chart default
+    # (https://oidc-discovery.<trustDomain>), pinned here because the Curity
+    # token-exchange procedure depends on it twice: it is the actor_token's
+    # expected issuer, and it becomes `act.iss`, the namespace of every workload
+    # actor in the delegation chain (OAuth Actor Profile, docs/actor-profile.md).
+    # Change it here and in k8s/curity/procedures/*.js (SPIRE_JWT_ISSUER) together.
+    jwtIssuer: https://oidc-discovery.demo.curity.local
+
     # Must match the KIND cluster name so the k8s_psat node attestor's selectors
     # work. See: scripts/cluster-routing.sh + Makefile CLUSTER_NAME.
     clusterName: ai-agents-demo

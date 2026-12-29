@@ -1,6 +1,13 @@
 import type { Request, Response, NextFunction } from 'express';
 import type { AuthInfo } from '@modelcontextprotocol/server';
-import { CurityAuthError, verifyJwt, decorateSpanWithIdentity, type VerifiedJwt } from '@ai-agents-demo/auth-curity';
+import {
+  CurityAuthError,
+  verifyJwt,
+  decorateSpanWithIdentity,
+  evaluateDelegatedToken,
+  delegationFailureResponse,
+  type VerifiedJwt,
+} from '@ai-agents-demo/auth-curity';
 import type { Config } from './config.js';
 
 export type AuthedRequest = Request & { caller?: VerifiedJwt; auth?: AuthInfo };
@@ -47,28 +54,18 @@ export function authMiddleware(cfg: Config) {
         jwksUri: cfg.curityJwksUri,
       });
 
-      // Require an OBO `act` claim; the actor must be a known agent SPIFFE ID.
-      const actSub = verified.payload.act?.sub;
-      if (!actSub) {
-        res
-          .status(401)
-          .set(
-            'www-authenticate',
-            bearerChallenge({
-              realm: cfg.expectedAudience,
-              error: 'invalid_token',
-              error_description: 'missing act.sub (OBO required)',
-              resource_metadata: cfg.resourceMetadataUrl,
-            }),
-          )
-          .json({ error: 'invalid_token', error_description: 'missing act.sub (OBO required)' });
-        return;
-      }
-      if (!cfg.actorPattern.test(actSub)) {
-        res
-          .status(403)
-          .set('www-authenticate', `Bearer error="access_denied", error_description="actor not allowed"`)
-          .json({ error: 'access_denied', error_description: `actor ${actSub} not allowed` });
+      // Delegation (OAuth Actor Profile §8.1/§8.2, docs/actor-profile.md): `act`
+      // required and conforming (iss + sub on every hop, depth limit) → else 401
+      // invalid_token; the OUTERMOST actor (iss, sub) must be agentgateway → else 403
+      // actor_unauthorized. The agent(s) beneath it are prior-actor context.
+      const delegation = evaluateDelegatedToken(verified.payload, cfg.actorPolicy);
+      if (!delegation.ok) {
+        console.warn(JSON.stringify({ msg: 'delegation rejected', service: 'mcp-inspect', error: delegation.error, reason: delegation.reason }));
+        const r = delegationFailureResponse(delegation, {
+          realm: cfg.expectedAudience,
+          resource_metadata: cfg.resourceMetadataUrl,
+        });
+        res.status(r.status).set('www-authenticate', r.challenge).json(r.body);
         return;
       }
 
@@ -94,7 +91,7 @@ export function authMiddleware(cfg: Config) {
       // validated bearer forward as the next hop's `subject_token`.
       (req as AuthedRequest).auth = {
         token,
-        clientId: String(verified.payload.client_id ?? verified.payload.act?.sub ?? 'unknown'),
+        clientId: String(verified.payload.client_id ?? delegation.outermost.sub),
         scopes: [...verified.scopes],
         extra: { sub: String(verified.payload.sub ?? 'unknown') },
       };

@@ -21,6 +21,12 @@ export interface ProtectedResourceMetadata {
    * extension, not something an off-the-shelf MCP client will read.
    */
   acr_values_supported?: string[];
+  /**
+   * OAuth Actor Profile §10.2: delegated access to this resource requires actor
+   * information conforming to the profile (`act` with `iss` + `sub` on every hop).
+   * Always true here — every caller acts on a user's behalf through the gateway.
+   */
+  actor_profile_required: true;
 }
 
 export function buildResourceMetadata(i: ResourceMetadataInput): ProtectedResourceMetadata {
@@ -29,6 +35,7 @@ export function buildResourceMetadata(i: ResourceMetadataInput): ProtectedResour
     authorization_servers: [i.authorizationServer],
     scopes_supported: i.scopesSupported,
     bearer_methods_supported: ['header'],
+    actor_profile_required: true,
     ...(i.acrValuesSupported ? { acr_values_supported: i.acrValuesSupported } : {}),
   };
 }

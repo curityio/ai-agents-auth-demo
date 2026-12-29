@@ -8,8 +8,13 @@ vi.mock('@ai-agents-demo/auth-curity', async () => {
   return { ...actual, verifyJwt: vi.fn() };
 });
 
-import { verifyJwt, CurityAuthError } from '@ai-agents-demo/auth-curity';
-import { authMiddleware, walkActChain } from '../src/auth-middleware.js';
+import {
+  verifyJwt,
+  CurityAuthError,
+  demoWorkloadActor,
+  SPIRE_ACTOR_NAMESPACE,
+} from '@ai-agents-demo/auth-curity';
+import { authMiddleware } from '../src/auth-middleware.js';
 import type { Config } from '../src/config.js';
 
 const cfg: Config = {
@@ -18,22 +23,25 @@ const cfg: Config = {
   curityJwksUri: 'https://curity.localtest.me/oauth/v2/oauth-anonymous/jwks',
   expectedAudience: 'ops-api',
   requiredScopes: ['ops:write'],
-  expectedActorChain: [
-    /^spiffe:\/\/demo\.curity\.local\/ns\/mcp\/sa\/mcp-ops$/,
-    /^spiffe:\/\/demo\.curity\.local\/ns\/agents\/sa\/agent-specialist$/,
-    /^spiffe:\/\/demo\.curity\.local\/ns\/agents\/sa\/agent-copilot$/,
-  ],
+  actorPolicy: {
+    allowedActors: [demoWorkloadActor('mcp', 'mcp-ops')],
+    trustedActorIssuers: [SPIRE_ACTOR_NAMESPACE],
+  },
   targetNamespace: 'prod',
   requiredAcr: 'mfa',
   resourceMetadataUrl: 'https://ops-api.localtest.me/.well-known/oauth-protected-resource',
 };
 
+const NS = SPIRE_ACTOR_NAMESPACE;
 const MCP_OPS = 'spiffe://demo.curity.local/ns/mcp/sa/mcp-ops';
+const GATEWAY = 'spiffe://demo.curity.local/ns/mcp/sa/agentgateway';
 const SPECIALIST = 'spiffe://demo.curity.local/ns/agents/sa/agent-specialist';
 const COPILOT = 'spiffe://demo.curity.local/ns/agents/sa/agent-copilot';
 
-/** Canonical depth-3 act claim: outer=mcp-ops, then specialist, then copilot. */
-const FULL_ACT = { sub: MCP_OPS, act: { sub: SPECIALIST, act: { sub: COPILOT } } };
+/** Actor-profile-conformant hop (§3.4: sub + iss). */
+const hop = (sub: string, act?: unknown) => ({ sub, iss: NS, ...(act ? { act } : {}) });
+/** The chain ops-api receives: outer=mcp-ops, then agentgateway, specialist, copilot. */
+const FULL_ACT = hop(MCP_OPS, hop(GATEWAY, hop(SPECIALIST, hop(COPILOT))));
 
 function mockRes() {
   const res = {
@@ -64,15 +72,6 @@ function mockReq(authz?: string): Request {
   } as unknown as Request;
 }
 
-describe('walkActChain', () => {
-  it('returns the depth-3 chain outer→inner', () => {
-    expect(walkActChain(FULL_ACT)).toEqual([MCP_OPS, SPECIALIST, COPILOT]);
-  });
-  it('returns [] for non-object input', () => {
-    expect(walkActChain(undefined)).toEqual([]);
-  });
-});
-
 describe('authMiddleware (ops-api)', () => {
   beforeEach(() => vi.mocked(verifyJwt).mockReset());
 
@@ -97,30 +96,47 @@ describe('authMiddleware (ops-api)', () => {
     expect(res.body).toMatchObject({ error: 'insufficient_scope' });
   });
 
-  it('403 act_chain_length when mcp-ops actor is absent (depth-2 only)', async () => {
+  const run = async (payload: Record<string, unknown>, scopes = ['ops:write']) => {
     vi.mocked(verifyJwt).mockResolvedValueOnce({
-      payload: { act: { sub: SPECIALIST, act: { sub: COPILOT } }, acr: 'mfa' },
+      payload,
       protectedHeader: { alg: 'RS256' },
-      scopes: new Set(['ops:write']),
+      scopes: new Set(scopes),
     });
     const res = mockRes();
     const next = vi.fn();
     await authMiddleware(cfg)(mockReq('Bearer x'), res, next);
-    expect(res.statusCode).toBe(403);
-    expect(res.body).toMatchObject({ error: 'act_chain_length' });
+    return { res, next };
+  };
+
+  // OAuth Actor Profile §8.1/§8.2 (docs/actor-profile.md).
+  it('401 invalid_token when act is absent (delegated access only)', async () => {
+    const { res, next } = await run({ acr: 'mfa' });
+    expect(res.statusCode).toBe(401);
+    expect(res.body).toEqual({ error: 'invalid_token' });
+    expect(next).not.toHaveBeenCalled();
   });
 
-  it('403 act_chain_order when mcp-ops is not outermost', async () => {
-    vi.mocked(verifyJwt).mockResolvedValueOnce({
-      payload: { act: { sub: SPECIALIST, act: { sub: MCP_OPS, act: { sub: COPILOT } } }, acr: 'mfa' },
-      protectedHeader: { alg: 'RS256' },
-      scopes: new Set(['ops:write']),
-    });
-    const res = mockRes();
-    const next = vi.fn();
-    await authMiddleware(cfg)(mockReq('Bearer x'), res, next);
+  it('401 invalid_token for an RFC 8693-only act (no iss) — nonconforming actor object', async () => {
+    const { res } = await run({ act: { sub: MCP_OPS, act: { sub: SPECIALIST } }, acr: 'mfa' });
+    expect(res.statusCode).toBe(401);
+    expect(res.headers['www-authenticate']).toContain('error="invalid_token"');
+  });
+
+  it('401 invalid_token for a chain deeper than the limit', async () => {
+    const { res } = await run({ act: hop(MCP_OPS, FULL_ACT), acr: 'mfa' });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('403 actor_unauthorized when the OUTERMOST actor is not mcp-ops — no actor detail leaks', async () => {
+    const { res } = await run({ act: hop(SPECIALIST, hop(COPILOT)), acr: 'mfa' });
     expect(res.statusCode).toBe(403);
-    expect(res.body).toMatchObject({ error: 'act_chain_order', position: 0 });
+    expect(res.body).toEqual({ error: 'actor_unauthorized' });
+    expect(res.headers['www-authenticate']).not.toContain('spiffe');
+  });
+
+  it('inner actors are prior-actor context: a shorter chain under mcp-ops is NOT rejected here (the AS gates how it was minted)', async () => {
+    const { next } = await run({ act: hop(MCP_OPS, hop(COPILOT)), acr: 'mfa' });
+    expect(next).toHaveBeenCalledOnce();
   });
 
   it('401 insufficient_user_authentication when acr is not mfa', async () => {
@@ -137,7 +153,7 @@ describe('authMiddleware (ops-api)', () => {
     expect(res.headers['www-authenticate']).toContain('acr_values="mfa"');
   });
 
-  it('next() on the canonical depth-3 chain with acr=mfa', async () => {
+  it('next() on the canonical chain with acr=mfa', async () => {
     vi.mocked(verifyJwt).mockResolvedValueOnce({
       payload: { act: FULL_ACT, acr: 'mfa' },
       protectedHeader: { alg: 'RS256' },

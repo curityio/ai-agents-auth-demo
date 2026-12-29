@@ -167,7 +167,14 @@ PAYLOAD=$(echo "$SPECIALIST_BEARER" | decode_jwt_payload)
 ACT_SUB=$(echo "$PAYLOAD" | jq -r '.act.sub // empty')
 [[ "$ACT_SUB" == "spiffe://demo.curity.local/ns/agents/sa/agent-copilot" ]] \
   || { red "expected act.sub=copilot, got: $ACT_SUB"; exit 1; }
-green "  OK (specialist-bound token issued, act.sub=copilot)"
+# OAuth Actor Profile §3.4: every actor object names the namespace of its sub.
+ACT_ISS=$(echo "$PAYLOAD" | jq -r '.act.iss // empty')
+[[ "$ACT_ISS" == "https://oidc-discovery.demo.curity.local" ]] \
+  || { red "expected act.iss=SPIRE JWT issuer, got: ${ACT_ISS:-<absent>}"; exit 1; }
+MAY_ACT_ISS=$(echo "$PAYLOAD" | jq -r '.may_act.iss // empty')
+[[ "$MAY_ACT_ISS" == "https://oidc-discovery.demo.curity.local" ]] \
+  || { red "expected may_act.iss=SPIRE JWT issuer, got: ${MAY_ACT_ISS:-<absent>}"; exit 1; }
+green "  OK (specialist-bound token issued, act=(copilot, SPIRE iss), may_act carries iss)"
 
 # ----- Step B: specialist re-exchange → aud=mcp-gateway ------------------
 note "[B] Exchange specialist-bound token → mcp-gateway (specialist client + specialist SVID)"
@@ -195,7 +202,12 @@ INNER_SUB=$(echo "$PAYLOAD" | jq -r '.act.act.sub // empty')
   || { red "outer act.sub wrong: $OUTER_SUB"; exit 1; }
 [[ "$INNER_SUB" == "spiffe://demo.curity.local/ns/agents/sa/agent-copilot" ]] \
   || { red "inner act.act.sub wrong: $INNER_SUB"; exit 1; }
-green "  OK (aud=mcp-gateway; depth-2 chain: outer=specialist, inner=copilot)"
+# Actor Profile §3.4/§5: both hops carry iss; the inner hop is preserved verbatim.
+for path in .act.iss .act.act.iss; do
+  v=$(echo "$PAYLOAD" | jq -r "$path // empty")
+  [[ "$v" == "https://oidc-discovery.demo.curity.local" ]] || { red "$path wrong: ${v:-<absent>}"; exit 1; }
+done
+green "  OK (aud=mcp-gateway; depth-2 chain: outer=specialist, inner=copilot, both with iss)"
 
 # ----- Step C: restart_deployment through the gateway /ops/mcp -----------
 note "[C] Positive: restart_deployment through the gateway (gateway adds its act position)"

@@ -133,15 +133,20 @@ gateway-config choice made via `.demo.env`, not a property of either agent; see
 3. **Required scope** (`inspect:read` or `ops:write`) → else 403 `insufficient_scope`,
    with `scope` **and** `resource_metadata` on the challenge (MCP 2026-07-28 asks for
    the latter "for consistency with 401 responses").
-4. **`act` present** → else 403 `act_required` (no direct user invocation allowed).
-5. **Exact actor chain** — `walkActChain()` flattens the nested `act` outer→inner;
-   length and per-position SPIFFE-ID regex must match the expected chain. Most
-   servers pin a **single** chain (`expectedActorChain`) and emit fine-grained
-   codes (`act_chain_length` / `act_chain_order` / `act_chain_unknown`). **inspect-api
-   is the exception:** it accepts **multiple** chains (`expectedActorChains`, a
-   `RegExp[][]`) via `chainMatchesAny()` — copilot reading directly *or* the
-   specialist reading while it remediates — and collapses to one `act_chain` code
-   (per-position diagnostics are ambiguous when several chains are valid).
+4. **Delegation, per the OAuth Actor Profile** ([`actor-profile.md`](actor-profile.md))
+   — `evaluateDelegatedToken()` in `packages/auth-curity/src/actor-profile.ts`:
+   - `act` present, and every visible hop an object with a string `sub` **and**
+     `iss` (the namespace of `sub`), at most 4 deep → else **401 `invalid_token`**
+     (§8.1). An RFC 8693-only `act` (no `iss`) is non-conforming.
+   - The **outermost** actor's canonical id `(act.iss, act.sub)` must be in the
+     server's `actorPolicy.allowedActors`, under a trusted `act.iss` → else **403
+     `actor_unauthorized`** (§8.2). The error body names no actor; the detail goes
+     to the log only.
+   - **Inner actors are prior-actor context** (§3.6.1): logged and traced, never an
+     authorization input. The paths that may produce a token are enforced where they
+     are created — Curity's `allowedActor` + `may_act` gates at each exchange.
+   (Run before the scope check: §9 ranks token validity above authorization.)
+5. **Required scope** — see step 3 (the middleware checks delegation first).
 6. **(Privileged tier only) RFC 9470 step-up** — `acr === 'mfa'` → else 401
    `insufficient_user_authentication` with `acr_values=mfa` + `resource_metadata`.
 
@@ -155,17 +160,23 @@ gateway-config choice made via `.demo.env`, not a property of either agent; see
 > off-the-shelf MCP client will honour the 403/`scope` path but will not know what to
 > do with `acr_values`. See `apps/mcp-*/src/protected-resource-metadata.ts`.
 
-Expected chain(s) per service (outer = most recent actor):
+Authorized **outermost** actor per service (everything beneath it is prior-actor
+context; all actor ids are SPIFFE IDs under `act.iss =
+https://oidc-discovery.demo.curity.local`, the SPIRE JWT-SVID issuer):
 
-| Service | Expected chain(s) |
-|---|---|
-| `mcp-inspect` | *(no act-chain enforced in its own middleware; inspect-api enforces downstream)* |
-| `inspect-api` | `[mcp-inspect, agentgateway, agent-copilot]` **or** `[mcp-inspect, agentgateway, agent-specialist, agent-copilot]` |
-| `mcp-ops` | `[agentgateway, agent-specialist, agent-copilot]` |
-| `ops-api` | `[mcp-ops, agentgateway, agent-specialist, agent-copilot]` |
+| Service | Outermost actor | Typical full chain (audit only) |
+|---|---|---|
+| agentgateway `/inspect/mcp`, `/llm` | `agent-copilot` or `agent-specialist` | `[copilot]` / `[specialist, copilot]` |
+| agentgateway `/ops/mcp` | `agent-specialist` | `[specialist, copilot]` |
+| `agent-specialist` (A2A) | `agent-copilot` | `[copilot]` |
+| `mcp-inspect` | `agentgateway` | `[agentgateway, copilot]` or `[agentgateway, specialist, copilot]` |
+| `inspect-api` | `mcp-inspect` | `[mcp-inspect, agentgateway, …]` |
+| `mcp-ops` | `agentgateway` | `[agentgateway, specialist, copilot]` |
+| `ops-api` | `mcp-ops` | `[mcp-ops, agentgateway, specialist, copilot]` |
 
-agentgateway's `/llm` route is not in this table — it enforces `aud=llm-gateway` +
-`llm:invoke` but no `act`-chain at all (see §3.6).
+The gateway rows are deny-only CEL `authorization` rules (fail open, bare 403); the
+rest are `evaluateDelegatedToken`. Both MCP servers' RFC 9728 documents, and the
+gateway's, advertise `actor_profile_required: true` (§10.2).
 
 ### The specialist's remediation loop (`runRemediation`)
 

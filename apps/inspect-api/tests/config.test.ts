@@ -22,19 +22,13 @@ describe('loadConfig (inspect-api)', () => {
     expect(cfg.expectedAudience).toBe('inspect-api');
     expect(cfg.requiredScopes).toEqual(['inspect:read']);
     expect(cfg.targetNamespace).toBe('prod');
-    expect(cfg.expectedActorChains.map((c) => c.map((re) => re.source))).toEqual([
-      [
-        '^spiffe:\\/\\/demo\\.curity\\.local\\/ns\\/mcp\\/sa\\/mcp-inspect$',
-        '^spiffe:\\/\\/demo\\.curity\\.local\\/ns\\/mcp\\/sa\\/agentgateway$',
-        '^spiffe:\\/\\/demo\\.curity\\.local\\/ns\\/agents\\/sa\\/agent-copilot$',
+    // OAuth Actor Profile §8.2: only the outermost actor is authorized.
+    expect(cfg.actorPolicy).toEqual({
+      allowedActors: [
+        { iss: 'https://oidc-discovery.demo.curity.local', sub: 'spiffe://demo.curity.local/ns/mcp/sa/mcp-inspect' },
       ],
-      [
-        '^spiffe:\\/\\/demo\\.curity\\.local\\/ns\\/mcp\\/sa\\/mcp-inspect$',
-        '^spiffe:\\/\\/demo\\.curity\\.local\\/ns\\/mcp\\/sa\\/agentgateway$',
-        '^spiffe:\\/\\/demo\\.curity\\.local\\/ns\\/agents\\/sa\\/agent-specialist$',
-        '^spiffe:\\/\\/demo\\.curity\\.local\\/ns\\/agents\\/sa\\/agent-copilot$',
-      ],
-    ]);
+      trustedActorIssuers: ['https://oidc-discovery.demo.curity.local'],
+    });
   });
 
   it('throws when a required env var is missing', () => {
@@ -42,14 +36,4 @@ describe('loadConfig (inspect-api)', () => {
     expect(() => loadConfig()).toThrow(/CURITY_JWKS_URI/);
   });
 
-  it('accepts the agentgateway position in both read chains', () => {
-    const cfg = loadConfig();
-    const gw = 'spiffe://demo.curity.local/ns/mcp/sa/agentgateway';
-    // Path A: [mcp-inspect, gateway, copilot]
-    expect(cfg.expectedActorChains[0]![1]!.test(gw)).toBe(true);
-    expect(cfg.expectedActorChains[0]!.length).toBe(3);
-    // Path B: [mcp-inspect, gateway, specialist, copilot]
-    expect(cfg.expectedActorChains[1]![1]!.test(gw)).toBe(true);
-    expect(cfg.expectedActorChains[1]!.length).toBe(4);
-  });
 });

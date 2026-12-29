@@ -18,7 +18,12 @@ export interface VerifiedJwt {
   payload: JWTPayload & {
     scope?: string;
     scp?: string[];
-    act?: { sub: string; act?: unknown };
+    // OAuth Actor Profile §3.4: every actor object carries `sub` and its namespace
+    // `iss`; `sub_profile` optionally classifies it. Validate with
+    // evaluateDelegatedToken() rather than reading this shape on trust.
+    act?: { sub: string; iss?: string; sub_profile?: string; act?: unknown };
+    /** Entity profile of the SUBJECT (e.g. `user`), never of an actor. */
+    sub_profile?: string;
     // Standard OIDC authentication-context-class claim (e.g. 'mfa'). Curity can't
     // declare `acr` as a custom claim definition (reserved name), so it's written
     // procedurally — by the authorization-code token procedure on login and by the

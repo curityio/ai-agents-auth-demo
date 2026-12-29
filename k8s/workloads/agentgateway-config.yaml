@@ -115,6 +115,9 @@ binds:
             url: http://curity.curity.svc.cluster.local:8443/oauth/v2/oauth-anonymous/jwks
           resourceMetadata:
             resource: https://mcp-gateway.localtest.me/inspect/mcp
+            # OAuth Actor Profile §10.2: delegated access needs a conforming `act`
+            # (flattened + snake_cased into `actor_profile_required: true`).
+            actorProfileRequired: true
             # agentgateway hard-codes an informational `mcp_protocol_version: 2025-06-18`
             # into the document (not an RFC 9728 field); configured keys win, so state
             # the revision this gateway actually negotiates (fact #26).
@@ -145,6 +148,21 @@ binds:
         # never trips the rule.
         authorization:
           rules:
+          # OAuth Actor Profile (docs/actor-profile.md) — this gateway is a resource
+          # server for aud=mcp-gateway, and every token it accepts carries `act`, so it
+          # is evaluated as delegated (§8.1): `act` required with `iss` + `sub` on every
+          # visible hop, depth ≤ 4, and (§8.2) only the OUTERMOST actor (act.iss,
+          # act.sub) is authorized — prior actors never decide access. All deny-only,
+          # for the reason the namespace rule below gives: an expression that cannot
+          # evaluate fails OPEN (agentgateway validates no CEL at load, fact #29), so a
+          # mistake here can never lock real traffic out; the authoritative checks
+          # (Curity at the exchange, the MCP servers' evaluateDelegatedToken) remain.
+          # A refusal is a bare 403 — agentgateway cannot shape the body — where the
+          # profile would answer 401 invalid_token for the structural rules.
+          - deny: '!has(jwt.act) || !has(jwt.act.sub) || !has(jwt.act.iss)'
+          - deny: 'has(jwt.act.act) && (!has(jwt.act.act.sub) || !has(jwt.act.act.iss) || (has(jwt.act.act.act) && (!has(jwt.act.act.act.sub) || !has(jwt.act.act.act.iss) || (has(jwt.act.act.act.act) && (!has(jwt.act.act.act.act.sub) || !has(jwt.act.act.act.act.iss) || has(jwt.act.act.act.act.act))))))'
+          # Read tier: either agent may read (the copilot directly, the specialist while remediating).
+          - deny: 'jwt.act.iss != "https://oidc-discovery.demo.curity.local" || !(jwt.act.sub in ["spiffe://demo.curity.local/ns/agents/sa/agent-copilot", "spiffe://demo.curity.local/ns/agents/sa/agent-specialist"])'
           - deny: 'has(mcp.tool.arguments.namespace) && mcp.tool.arguments.namespace != "prod"'
         extAuthz:
           host: localhost:8090
@@ -222,6 +240,9 @@ binds:
             url: http://curity.curity.svc.cluster.local:8443/oauth/v2/oauth-anonymous/jwks
           resourceMetadata:
             resource: https://mcp-gateway.localtest.me/ops/mcp
+            # OAuth Actor Profile §10.2: delegated access needs a conforming `act`
+            # (flattened + snake_cased into `actor_profile_required: true`).
+            actorProfileRequired: true
             # agentgateway hard-codes an informational `mcp_protocol_version: 2025-06-18`
             # into the document (not an RFC 9728 field); configured keys win, so state
             # the revision this gateway actually negotiates (fact #26).
@@ -304,6 +325,11 @@ binds:
         # Keep 'prod' in step with TARGET_NAMESPACE on mcp-ops/ops-api.
         authorization:
           rules:
+          # Actor Profile §8.1/§8.2 — same structural rules as the inspect route.
+          - deny: '!has(jwt.act) || !has(jwt.act.sub) || !has(jwt.act.iss)'
+          - deny: 'has(jwt.act.act) && (!has(jwt.act.act.sub) || !has(jwt.act.act.iss) || (has(jwt.act.act.act) && (!has(jwt.act.act.act.sub) || !has(jwt.act.act.act.iss) || (has(jwt.act.act.act.act) && (!has(jwt.act.act.act.act.sub) || !has(jwt.act.act.act.act.iss) || has(jwt.act.act.act.act.act))))))'
+          # Write tier: only the specialist acts on ops tools — the copilot delegates over A2A.
+          - deny: 'jwt.act.iss != "https://oidc-discovery.demo.curity.local" || !(jwt.act.sub in ["spiffe://demo.curity.local/ns/agents/sa/agent-specialist"])'
           - deny: 'mcp.tool.name == "set_deployment_image" && !("sre" in jwt.roles)'
           - deny: 'has(mcp.tool.arguments.namespace) && mcp.tool.arguments.namespace != "prod"'
         extAuthz:
@@ -378,6 +404,12 @@ binds:
         authorization:
           rules:
           - require: '"llm:invoke" in (jwt.scope.split(" "))'
+          # Actor Profile §8.1/§8.2 for aud=llm-gateway: the token is delegated (act =
+          # the agent that exchanged it); only the two LLM agents may spend it.
+          - deny: '!has(jwt.act) || !has(jwt.act.sub) || !has(jwt.act.iss)'
+          - deny: 'has(jwt.act.act) && (!has(jwt.act.act.sub) || !has(jwt.act.act.iss) || (has(jwt.act.act.act) && (!has(jwt.act.act.act.sub) || !has(jwt.act.act.act.iss) || (has(jwt.act.act.act.act) && (!has(jwt.act.act.act.act.sub) || !has(jwt.act.act.act.act.iss) || has(jwt.act.act.act.act.act))))))'
+          # Outermost actor: one of the two LLM agents.
+          - deny: 'jwt.act.iss != "https://oidc-discovery.demo.curity.local" || !(jwt.act.sub in ["spiffe://demo.curity.local/ns/agents/sa/agent-copilot", "spiffe://demo.curity.local/ns/agents/sa/agent-specialist"])'
         # BEGIN_LLM_PROVIDER
         backendAuth:
           key:

@@ -2,6 +2,19 @@ export { getOidcConfig, type OidcConfig } from './oidc.js';
 export { verifyJwt, type VerifyJwtOptions, type VerifiedJwt } from './verify.js';
 export { CurityAuthError } from './errors.js';
 export {
+  evaluateDelegatedToken,
+  parseActorChain,
+  isStringOrUri,
+  demoWorkloadActor,
+  delegationFailureResponse,
+  DEFAULT_MAX_ACT_DEPTH,
+  SPIRE_ACTOR_NAMESPACE,
+  type ActorId,
+  type ActorHop,
+  type ActorPolicy,
+  type DelegationVerdict,
+} from './actor-profile.js';
+export {
   exchangeToken,
   type ClientAuth,
   type ExchangeTokenParams,

@@ -3,35 +3,13 @@ import {
   CurityAuthError,
   verifyJwt,
   decorateSpanWithIdentity,
+  evaluateDelegatedToken,
+  delegationFailureResponse,
   type VerifiedJwt,
 } from '@ai-agents-demo/auth-curity';
 import type { Config } from './config.js';
 
 export type AuthedRequest = Request & { caller?: VerifiedJwt };
-
-interface ActNode {
-  sub?: string;
-  act?: ActNode | null;
-  [k: string]: unknown;
-}
-
-/**
- * Walk an `act` claim outer→inner and return the list of `sub` values.
- * Per RFC 8693 §4.1 the outermost `sub` is the MOST RECENT actor. Stops on the
- * first node missing a string `sub` so a malformed chain can't masquerade.
- */
-export function walkActChain(top: unknown): string[] {
-  const chain: string[] = [];
-  let cur = top as ActNode | null | undefined;
-  while (cur && typeof cur === 'object') {
-    if (typeof cur.sub !== 'string') return chain;
-    chain.push(cur.sub);
-    const next = cur.act;
-    if (!next || typeof next !== 'object') return chain;
-    cur = next;
-  }
-  return chain;
-}
 
 export function authMiddleware(cfg: Config) {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -52,7 +30,22 @@ export function authMiddleware(cfg: Config) {
       });
       decorateSpanWithIdentity(verified);
 
-      // 1. Required scope.
+      // 1. Delegation (OAuth Actor Profile §8.1/§8.2, docs/actor-profile.md): `act`
+      //    required and conforming (iss + sub on every hop, depth limit) → else 401
+      //    invalid_token; the OUTERMOST actor (iss, sub) must be mcp-ops → else 403
+      //    actor_unauthorized. Inner actors (gateway, specialist, copilot) are prior-
+      //    actor context — audit only, never matched. That the token could only have
+      //    been minted along the specialist path is the AS's job: Curity's allowedActor
+      //    + may_act gates refuse every other hop.
+      const delegation = evaluateDelegatedToken(verified.payload, cfg.actorPolicy);
+      if (!delegation.ok) {
+        console.warn(JSON.stringify({ msg: 'delegation rejected', service: 'ops-api', error: delegation.error, reason: delegation.reason }));
+        const r = delegationFailureResponse(delegation, { realm: cfg.expectedAudience });
+        res.status(r.status).set('www-authenticate', r.challenge).json(r.body);
+        return;
+      }
+
+      // 2. Required scope — the SUBJECT's authority (§8.2's other half).
       const missing = cfg.requiredScopes.filter((s) => !verified.scopes.has(s));
       if (missing.length > 0) {
         res
@@ -62,52 +55,7 @@ export function authMiddleware(cfg: Config) {
         return;
       }
 
-      // 2. act required.
-      const top = (verified.payload as { act?: unknown }).act;
-      if (!top || typeof top !== 'object') {
-        res
-          .status(403)
-          .set('www-authenticate', `Bearer error="access_denied", error_description="act_required"`)
-          .json({ error: 'act_required', error_description: 'OBO actor chain missing' });
-        return;
-      }
-
-      const chain = walkActChain(top);
-
-      // 3. Exact length.
-      if (chain.length !== cfg.expectedActorChain.length) {
-        res
-          .status(403)
-          .set(
-            'www-authenticate',
-            `Bearer error="access_denied", error_description="act_chain_length"`,
-          )
-          .json({
-            error: 'act_chain_length',
-            error_description: `expected ${cfg.expectedActorChain.length} actors, got ${chain.length}`,
-            chain,
-          });
-        return;
-      }
-
-      // 4. Per-position regex.
-      for (let i = 0; i < chain.length; i++) {
-        const expected = cfg.expectedActorChain[i]!;
-        if (!expected.test(chain[i]!)) {
-          const knownInChain = cfg.expectedActorChain.some((re) => re.test(chain[i]!));
-          const errCode = knownInChain ? 'act_chain_order' : 'act_chain_unknown';
-          res
-            .status(403)
-            .set(
-              'www-authenticate',
-              `Bearer error="access_denied", error_description="${errCode}"`,
-            )
-            .json({ error: errCode, position: i, sub: chain[i]!, chain });
-          return;
-        }
-      }
-
-      // 5. RFC 9470 step-up — leaf token must carry acr=mfa.
+      // 3. RFC 9470 step-up — leaf token must carry acr=mfa.
       const acr = verified.payload.acr;
       if (acr !== cfg.requiredAcr) {
         const challenge =
